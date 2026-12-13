@@ -867,6 +867,40 @@ function cmdTemplates(pos, flags) {
   throw new Usage(`unknown templates command "${sub}"`);
 }
 
+const SIDEBAR_BLOCK = { id: "swarm-bar", type: "block", size: { px: 36 }, content: { mod: "swarm", props: { view: "sidebar" } } };
+
+/** Finds the node whose id is `id` anywhere in a layout tree, with its parent. */
+function findNode(node, id, parent = null) {
+  if (node?.id === id) return { node, parent };
+  for (const c of node?.children ?? []) { const f = findNode(c, id, node); if (f) return f; }
+  return null;
+}
+
+/** `swarm layout add-sidebar|rm-sidebar --layout <file>`: the Swarm row above a personal layout's sidebar footer. */
+function cmdLayout(pos, flags) {
+  const [sub] = pos;
+  const file = flags.layout ? String(flags.layout) : null;
+  if (!file || (sub !== "add-sidebar" && sub !== "rm-sidebar")) throw new Usage("usage: swarm layout add-sidebar|rm-sidebar --layout <layouts/<name>.json>");
+  if (!fs.existsSync(file)) throw new Usage(`no layout file ${file}`);
+  let layout;
+  try { layout = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { throw new Usage(`${file} is not valid JSON: ${e.message}`); }
+  if (!layout.cloned_from) throw new Usage(`${path.basename(file)} is a shipped layout; Herdr replaces it on start. Clone it first: herdr-app do layout.clone '{"name":"main","as":"main-swarm"}'`);
+  const sidebar = findNode(layout, "sidebar")?.node;
+  if (!sidebar || !Array.isArray(sidebar.children)) throw new Usage(`${path.basename(file)} has no "sidebar" column to put the Swarm row in`);
+  const at = sidebar.children.findIndex((n) => n.id === "swarm-bar");
+  if (sub === "add-sidebar") {
+    if (at >= 0) return `${path.basename(file)}: the Swarm row is already there`;
+    const footer = sidebar.children.findIndex((n) => n.id === "sidebar-footer-row" || n.id === "sidebar-footer");
+    sidebar.children.splice(footer >= 0 ? footer : sidebar.children.length, 0, JSON.parse(JSON.stringify(SIDEBAR_BLOCK)));
+    fs.writeFileSync(file, JSON.stringify(layout, null, 2) + "\n");
+    return `${path.basename(file)}: Swarm row added above the sidebar footer`;
+  }
+  if (at < 0) return `${path.basename(file)}: no Swarm row to remove`;
+  sidebar.children.splice(at, 1);
+  fs.writeFileSync(file, JSON.stringify(layout, null, 2) + "\n");
+  return `${path.basename(file)}: Swarm row removed`;
+}
+
 function cmdHarnesses(_pos, flags) {
   const hs = loadHarnesses();
   const list = Object.entries(hs).map(([name, h]) => ({ name, ...h, installed: harnessInstalled(name, h) }));
@@ -1047,6 +1081,7 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
   swarm archive <id>… | --finished                hide finished swarms from the panel (files stay)
   swarm done                                      mark the swarm finished
   swarm open [--tab]                              the panel beside this terminal, or the Swarm management tab
+  swarm layout add-sidebar|rm-sidebar --layout F  the sidebar's Swarm row in a personal layout (install.sh does this)
   swarm ls | swarm protocol worker|coordinator | swarm help
 
 The current swarm is the caller's own (hc labels), else --swarm <id> / $SWARM_ID, else the newest live one.
@@ -1079,7 +1114,7 @@ function parseArgv(argv) {
   return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
 }
 
-const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
+const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, layout: cmdLayout, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
 
 function main(argv = process.argv.slice(2)) {
   const [cmd, ...more] = argv;

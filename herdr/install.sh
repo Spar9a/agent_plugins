@@ -1,42 +1,61 @@
 #!/bin/sh
-# Installs Swarm and Usage for Herdr:
-#   the Swarm mod      -> $HERDR_APP_HOME (default ~/.config/herdr-app)/mods/swarm
+# Installs Swarm for Herdr and the Usage mod:
+#   mods               -> $HERDR_APP_HOME (default ~/.config/herdr-app)/mods/{swarm,usage}
 #   the swarm CLI      -> ~/.local/bin/swarm
-#   the /swarm skill   -> $CLAUDE_CONFIG_DIR (default ~/.claude)/skills/swarm
-#   the Usage mod      -> $HERDR_APP_HOME/mods/usage
 #   the usage CLI      -> ~/.local/share/herdr-usage, linked as ~/.local/bin/herdr-usage
-# Safe to run again. Nothing else on the machine is touched.
+#   the /swarm skill   -> $CLAUDE_CONFIG_DIR (default ~/.claude)/skills/swarm
+#   a "Swarm" row above the sidebar footer of your personal layout (clones `main` as `main-swarm` if you use a shipped one)
+# Safe to run again. Pass --no-layout to leave layouts alone.
 set -eu
 root="$(cd "$(dirname "$0")" && pwd)"
 herdr_home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 bin="$HOME/.local/bin"
+with_layout=1
+for arg in "$@"; do case "$arg" in --no-layout) with_layout=0 ;; *) echo "Usage: sh install.sh [--no-layout]" >&2; exit 2 ;; esac; done
 
 for tool in hc node; do
   command -v "$tool" >/dev/null 2>&1 || { echo "install.sh: $tool not found on PATH. Herdr (herdr.dev) and Node.js >= 18 are required." >&2; exit 1; }
 done
-command -v herdr-app >/dev/null 2>&1 || echo "install.sh: herdr-app not on PATH; the mod is copied but not checked. Open Herdr once, then run this again." >&2
+command -v herdr-app >/dev/null 2>&1 || echo "install.sh: herdr-app not on PATH; mods are copied but not checked and no layout is changed. Open Herdr once, then run this again." >&2
 
 mkdir -p "$herdr_home/mods/swarm" "$herdr_home/mods/usage" "$bin" "$claude_home/skills/swarm"
 cp "$root/mods/swarm/main.js" "$root/mods/swarm/logic.js" "$root/mods/swarm/mod.json" "$root/mods/swarm/icon.svg" "$herdr_home/mods/swarm/"
-cp "$root/bin/swarm.cjs" "$bin/swarm" && chmod +x "$bin/swarm"
-cp "$root/skills/swarm/SKILL.md" "$claude_home/skills/swarm/"
 cp "$root/mods/usage/main.js" "$root/mods/usage/logic.js" "$root/mods/usage/mod.json" "$root/mods/usage/icon.svg" "$root/mods/usage/refresh.svg" "$root/mods/usage/sliders.svg" "$herdr_home/mods/usage/"
+cp "$root/bin/swarm.cjs" "$bin/swarm" && chmod +x "$bin/swarm"
 # The usage CLI loads its provider readers from beside itself, so it lives in its own folder.
 usage_home="$HOME/.local/share/herdr-usage"
 rm -rf "$usage_home" && mkdir -p "$usage_home/usage-providers"
 cp "$root/bin/usage.cjs" "$usage_home/" && chmod +x "$usage_home/usage.cjs"
 cp "$root"/bin/usage-providers/*.cjs "$usage_home/usage-providers/"
 rm -f "$bin/herdr-usage" && ln -s "$usage_home/usage.cjs" "$bin/herdr-usage"
+cp "$root/skills/swarm/SKILL.md" "$claude_home/skills/swarm/"
 
 if command -v herdr-app >/dev/null 2>&1; then
-  for mod in swarm usage; do herdr-app check "$herdr_home/mods/$mod" 2>&1 | grep -v "^WARN" || true; done
+  for mod in swarm usage; do
+    if ! herdr-app check "$herdr_home/mods/$mod" 2>&1 | grep -v "^WARN"; then echo "install.sh: herdr-app check failed for $mod" >&2; exit 1; fi
+  done
+  if [ "$with_layout" -eq 1 ]; then
+    # The Swarm sidebar row goes into the layout the window shows, if it is a personal (cloned) one.
+    active="$(herdr-app status 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).layout||"")}catch{}})')"
+    target="$herdr_home/layouts/${active:-main}.json"
+    if [ -n "$active" ] && node -e 'const l=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(l.cloned_from?0:1)' "$target" 2>/dev/null; then
+      "$bin/swarm" layout add-sidebar --layout "$target"
+    elif [ -n "$active" ]; then
+      if [ ! -f "$herdr_home/layouts/main-swarm.json" ]; then herdr-app do layout.clone '{"name":"main","as":"main-swarm"}' >/dev/null; fi
+      "$bin/swarm" layout add-sidebar --layout "$herdr_home/layouts/main-swarm.json"
+      herdr-app do layout.switch '{"name":"main-swarm"}' >/dev/null
+      echo "install.sh: switched to the layout main-swarm (a clone of main with the Swarm row); ctrl-shift-l cycles layouts."
+    else
+      echo "install.sh: Herdr window not reachable; run again with Herdr open to add the sidebar row, or pass --no-layout." >&2
+    fi
+  fi
 fi
 case ":$PATH:" in *":$bin:"*) ;; *) echo "install.sh: add $bin to your PATH so agents can run \`swarm\` (the mod finds it there anyway)." >&2 ;; esac
 
 echo "Installed:"
-echo "  mod    $herdr_home/mods/swarm   (palette: Swarm board; herdr-app do tab.new --name Swarm --mod swarm)"
-echo "  cli    $bin/swarm              (swarm help)"
-echo "  skill  $claude_home/skills/swarm  (/swarm <task> in Claude Code inside Herdr)"
+echo "  mod    $herdr_home/mods/swarm   (palette: Swarm; herdr-app do tab.new --name Swarm --mod swarm)"
 echo "  mod    $herdr_home/mods/usage   (palette: Usage: cost, tokens, limits; herdr-app do tab.new --name Usage --mod usage)"
+echo "  cli    $bin/swarm              (swarm help)"
 echo "  cli    $bin/herdr-usage        (herdr-usage help)"
+echo "  skill  $claude_home/skills/swarm  (/swarm <task> in Claude Code inside Herdr)"
