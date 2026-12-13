@@ -22,7 +22,7 @@ beforeEach(() => {
 const setState = (s) => fs.writeFileSync(state, JSON.stringify(s));
 const hcLog = () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l).filter((a) => a !== "--json"));
 const swarm = (args, env = {}) =>
-  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...process.env, SWARM_HOME: home, SWARM_HC: FAKE, FAKE_HC_LOG: log, FAKE_HC_STATE: state, HC_TERMINAL_ID: "t1", ...env } });
+  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...process.env, SWARM_HOME: home, SWARM_CONFIG_HOME: path.join(tmp, "cfg"), SWARM_TEMPLATES: path.join(tmp, "templates"), SWARM_WHICH: "claude:codex:pi", SWARM_HERDR_APP: "/nonexistent/herdr-app", SWARM_HC: FAKE, FAKE_HC_LOG: log, FAKE_HC_STATE: state, HC_TERMINAL_ID: "t1", ...env } });
 const swarmDirs = () => fs.readdirSync(home);
 const readJson = (id) => JSON.parse(fs.readFileSync(path.join(home, id, "swarm.json"), "utf8"));
 const board = (id) => fs.readFileSync(path.join(home, id, "board.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -60,23 +60,27 @@ test("post with no mention and no swarm exits 2", () => {
   assert.match(r.stderr, /not in a swarm/);
 });
 
-test("add runs hc run with labels and posts assign", () => {
+test("add launches through a per-launch template with labels and posts assign", () => {
   const id = newSwarm();
   const r = swarm(["add", "parser", "--role", "worker", "--model", "opus", "--permission-mode", "acceptEdits", "--", "Own src/parse.js. Run npm test."]);
   assert.equal(r.status, 0, r.stderr);
   const run = hcLog().find((a) => a[0] === "run");
   assert.ok(run.includes("--bg") && run.includes("--outlive-parent"));
   assert.equal(run[run.indexOf("--name") + 1], "parser");
-  assert.ok(run.includes(`swarm=${id}`) && run.includes("swarm.name=parser") && run.includes("swarm.role=worker") && run.includes("swarm.model=opus"));
-  const dash = run.indexOf("--");
-  assert.deepEqual(run.slice(dash + 1, dash + 7), ["claude", "--model", "opus", "--permission-mode", "acceptEdits", "--allowedTools"]);
-  assert.deepEqual(run.slice(dash + 7, dash + 9), ["Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)", "--"]);
-  const first = run[run.length - 1];
-  assert.ok(first.startsWith("# Swarm worker protocol"), first.slice(0, 40));
-  assert.ok(first.endsWith("Own src/parse.js. Run npm test."));
+  assert.ok(run.includes(`swarm=${id}`) && run.includes("swarm.name=parser") && run.includes("swarm.role=worker") && run.includes("swarm.model=opus") && run.includes("swarm.harness=claude"));
+  assert.ok(!run.includes("--") && !run.includes("claude"), "no argv launch: " + run.join(" "));
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  assert.match(last.template.name, /^swarm-parser-\d+$/);
+  assert.match(last.template.content, /^---\nname: swarm-parser-\d+\n/);
+  assert.match(last.template.content, /\ncommand: claude --model opus --allowedTools "Bash\(swarm post:\*\) [^\n]*" --permission-mode acceptEdits\n/);
+  const body = last.template.content.split("\n---\n")[1];
+  assert.ok(body.startsWith("You are a worker."), body.slice(0, 40));
+  assert.ok(body.includes("# Swarm worker protocol"));
+  assert.ok(last.template.task.startsWith(`You are @parser in swarm "Date utils" (${id}).`), last.template.task);
+  assert.ok(last.template.task.endsWith("Own src/parse.js. Run npm test."));
+  assert.equal(fs.existsSync(path.join(tmp, "templates", last.template.name + ".md")), false, "template removed after launch");
   const p = board(id)[1];
   assert.equal(p.kind, "assign"); assert.deepEqual(p.to, ["parser"]); assert.deepEqual(p.delivered, ["parser"]);
-  assert.match(r.stdout, /parser/);
 });
 
 test("add rejects bad or taken names", () => {
@@ -224,4 +228,78 @@ test("an undelivered brief is recorded as undelivered", () => {
   assert.match(r.stderr, /NOT delivered/);
   const p = board(id).at(-1);
   assert.deepEqual([p.delivered, p.undelivered], [[], ["w1"]]);
+});
+
+test("config lists built-ins, set/reset/rm roles, rejects unknown harness", () => {
+  const list = JSON.parse(swarm(["config", "--json"]).stdout);
+  assert.deepEqual(list.map((r) => [r.name, r.harness, r.source]), [["coordinator", "claude", "default"], ["worker", "claude", "default"], ["verifier", "claude", "default"], ["monitor", "claude", "default"]]);
+  const set = swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "codex", model: "gpt-5.4", prompt: "Codex worker prompt." })]);
+  assert.equal(set.status, 0, set.stderr);
+  const file = fs.readFileSync(path.join(tmp, "cfg", "roles", "worker.md"), "utf8");
+  assert.match(file, /^---\nharness: codex\nmodel: gpt-5.4\n/);
+  assert.ok(file.endsWith("Codex worker prompt."));
+  const after = JSON.parse(swarm(["config", "--json"]).stdout).find((r) => r.name === "worker");
+  assert.deepEqual([after.harness, after.model, after.source], ["codex", "gpt-5.4", "custom"]);
+  assert.match(swarm(["config", "show", "worker"]).stdout, /harness: codex/);
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "nope" })]).status, 2);
+  assert.equal(swarm(["config", "set", "Bad Name", "--json", "{}"]).status, 2);
+  assert.equal(swarm(["config", "rm", "worker"]).status, 2);
+  assert.equal(swarm(["config", "reset", "worker"]).status, 0);
+  assert.equal(JSON.parse(swarm(["config", "--json"]).stdout).find((r) => r.name === "worker").source, "default");
+  assert.equal(swarm(["config", "set", "reviewer", "--json", JSON.stringify({ harness: "pi", prompt: "Review only." })]).status, 0);
+  assert.ok(JSON.parse(swarm(["config", "--json"]).stdout).some((r) => r.name === "reviewer" && r.source === "custom"));
+  assert.equal(swarm(["config", "rm", "reviewer"]).status, 0);
+  assert.ok(!JSON.parse(swarm(["config", "--json"]).stdout).some((r) => r.name === "reviewer"));
+});
+
+test("harnesses lists the table with installed flags", () => {
+  const hs = JSON.parse(swarm(["harnesses", "--json"]).stdout);
+  assert.deepEqual(hs.filter((h) => h.installed).map((h) => h.name).sort(), ["claude", "codex", "pi"]);
+  assert.equal(hs.find((h) => h.name === "goose").installed, false);
+  assert.ok(hs.find((h) => h.name === "codex").command.startsWith("codex --no-daemon"));
+});
+
+test("add uses the role's harness and rejects unknown or uninstalled ones", () => {
+  const id = newSwarm();
+  swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "codex", model: "gpt-5.4" })]);
+  const r = swarm(["add", "w1", "--", "brief"]);
+  assert.equal(r.status, 0, r.stderr);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  assert.match(last.template.content, /\ncommand: codex --no-daemon -m gpt-5.4 -a never -s workspace-write /);
+  assert.ok(hcLog().find((a) => a[0] === "run").includes("swarm.harness=codex"));
+  assert.equal(swarm(["add", "w2", "--harness", "nope", "--", "x"]).status, 2);
+  const g = swarm(["add", "w3", "--harness", "goose", "--", "x"]);
+  assert.equal(g.status, 2); assert.match(g.stderr, /not installed/);
+  swarm(["config", "set", "verifier", "--json", JSON.stringify({ harness: "nope" })]);
+  fs.writeFileSync(path.join(tmp, "cfg", "roles", "verifier.md"), "---\nharness: nope\n---\nx");
+  const v = swarm(["add", "v1", "--role", "verifier", "--", "x"]);
+  assert.equal(v.status, 2); assert.match(v.stderr, /verifier.*nope|nope.*verifier/);
+  assert.equal(swarm(["add", "w4", "--permission-mode", "acceptEdits", "--", "x"]).status, 2, "permission-mode is claude-only");
+});
+
+test("start creates the swarm and launches the coordinator from its role, even without herdr-app", () => {
+  const r = swarm(["start", "Fix the tests", "--cwd", tmp], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const id = swarmDirs()[0];
+  const meta = readJson(id);
+  assert.equal(meta.title, "Fix the tests");
+  assert.equal(meta.coordinator, "t11");
+  const run = hcLog().find((a) => a[0] === "run");
+  assert.ok(run.includes(`swarm=${id}`) && run.includes("swarm.name=coordinator") && run.includes("swarm.role=coordinator") && run.includes("swarm.harness=claude"));
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  assert.match(last.template.content, /\ncommand: claude --allowedTools "Bash\(swarm:\*\)/);
+  const body = last.template.content.split("\n---\n")[1];
+  assert.ok(body.startsWith("You are the coordinator"), body.slice(0, 40));
+  assert.ok(body.includes("# Swarm coordinator protocol"));
+  assert.ok(last.template.task.includes(id) && /do not run swarm new/i.test(last.template.task) && last.template.task.endsWith("Fix the tests"));
+  assert.match(r.stdout, /t11/);
+  assert.match(r.stdout, /herdr-app/i);
+});
+
+test("members fails loudly when hc is unreachable", () => {
+  const id = newSwarm();
+  setState({ lsFails: true, terminals: members2(id) });
+  const r = swarm(["members", "--swarm", id], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /core unreachable/);
 });
