@@ -1,18 +1,28 @@
 // Pure decisions for the Swarm panel: no `herdr` imports, unit-tested with node.
 
-/** board.jsonl text -> { posts, bad }. Bad lines are counted, never fatal. */
+/** board.jsonl text -> { posts, bad }. Bad lines are counted, never fatal.
+ *  `{kind: "delivery", for: seq, delivered, undelivered}` lines update the post they name. */
 export function parseBoard(text) {
   const posts = [];
+  const deliveries = [];
   let bad = 0;
   for (const line of (text ?? "").split("\n")) {
     if (!line.trim()) continue;
     try {
       const p = JSON.parse(line);
-      if (typeof p !== "object" || p === null || typeof p.seq !== "number") throw new Error("shape");
-      posts.push({ seq: p.seq, at: p.at ?? 0, from: p.from ?? "?", to: p.to ?? [], kind: p.kind ?? "note", text: p.text ?? "", delivered: p.delivered ?? [], undelivered: p.undelivered ?? [] });
+      if (typeof p !== "object" || p === null) throw new Error("shape");
+      if (p.kind === "delivery") { if (typeof p.for !== "number") throw new Error("shape"); deliveries.push(p); continue; }
+      if (typeof p.seq !== "number") throw new Error("shape");
+      posts.push({ seq: p.seq, at: p.at ?? 0, from: p.from ?? "?", to: p.to ?? [], kind: p.kind ?? "note", text: p.text ?? "", delivered: [...(p.delivered ?? [])], undelivered: [...(p.undelivered ?? [])] });
     } catch {
       bad++;
     }
+  }
+  for (const d of deliveries) {
+    const p = posts.find((x) => x.seq === d.for);
+    if (!p) continue;
+    for (const n of d.delivered ?? []) { p.undelivered = p.undelivered.filter((x) => x !== n); if (!p.delivered.includes(n)) p.delivered.push(n); }
+    for (const n of d.undelivered ?? []) if (!p.delivered.includes(n) && !p.undelivered.includes(n)) p.undelivered.push(n);
   }
   posts.sort((a, b) => a.at - b.at || a.seq - b.seq);
   return { posts, bad };

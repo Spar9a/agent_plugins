@@ -79,12 +79,18 @@ skill that turns `/swarm <task>` into a swarm.
   `InputState`, `ScrollHandle`.
 - `bin/swarm.cjs`: the CLI (`new`, `add`, `post`, `redeliver`, `board`, `members`, `retire`,
   `done`, `ls`, `open`, `protocol`). Board: `~/.herdr/swarms/<id>/board.jsonl`, one JSON post per
-  line `{seq, at, from, to, kind, text, delivered, undelivered}`; `swarm.json`
+  line `{seq, at, from, to, kind, text, delivered, undelivered}` plus delivery records
+  `{kind: "delivery", for: seq, delivered, undelivered}` appended after each send (the file is
+  never rewritten; both parsers fold records into their post). A post is appended under a
+  `.lock` directory (seq = highest seq + 1) before any `hc send` runs; `swarm.json`
   `{id, title, created, cwd, coordinator, status, retired}`. Roster: `hc ls --label swarm=<id>`
   then `hc get` per terminal for labels (`swarm.name`, `swarm.role`, `swarm.model`). Delivery:
   `hc send <addr> "@<name> board #<seq> from @<from>: <text>"`. Workers:
   `hc run --bg --outlive-parent --name <name> --cwd <dir> --label … -- claude [--model M]
-  [--permission-mode M] --allowedTools "Bash(swarm:*)" -- "<worker protocol + brief>"`.
+  [--permission-mode M] --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*)
+  Bash(swarm protocol:*)" -- "<worker protocol + brief>"`. Starting, retiring or ending stays a
+  permission prompt for a worker; `--permission-mode bypassPermissions` is refused unless
+  `SWARM_ALLOW_BYPASS=1` is set by the person.
 - `skills/swarm/SKILL.md`: the coordinator protocol for Claude Code; `swarm protocol worker`
   prints what every worker is told.
 - `install.sh` / `uninstall.sh`; `node --test` with a fake `hc` in `fixtures/`.
@@ -96,12 +102,19 @@ skill that turns `/swarm <task>` into a swarm.
   tool name and the worker exits at once.
 - `hc send` refuses while the target is `blocked`; such posts land in `undelivered` and
   `swarm redeliver` retries them. Never `--force`.
-- A worker's first message is the brief itself; `swarm add` checks `first_message.sent` and
-  warns when it was not delivered (a trust dialog in an untrusted folder).
-- `seq` is the line count plus one at append time; two simultaneous posts can collide. The pane
-  sorts by `at` then `seq`.
+- A worker's first message is the brief itself; `swarm add` checks `first_message.sent` and,
+  when it was not delivered (a trust dialog in an untrusted folder), records the assign post as
+  undelivered so `swarm redeliver` can resend it once the worker is free.
+- Who posts: an hc terminal posts as its own `swarm.name` label; a terminal outside the swarm
+  must pass `--as`; `@you` is a plain shell (no `HC_TERMINAL_ID`) or `--as you`. An unlabeled hc
+  terminal never falls back to "the newest swarm", and an `hc get` failure is an error, not a guess.
+- `seq` is taken under the lock right before the append, so two posts in the same instant get
+  different numbers; a stale lock older than 5s is removed.
 - Mods cannot create `~/.herdr/swarms`; the CLI does on `swarm new`.
 - The pane's compose and retire paths exec the CLI; they were tested through the CLI directly.
+  A Retire confirmed in the popup is handed to the pane copy through the shared key
+  `swarm.retire`, because closing the popup cancels the popup copy's own tasks.
+- Follow uses `scroll_to_item(n - 1)` (zero-based last post); it was not clicked through in the app.
 - Local machine only. Herdr 0.1.21, hc 0.1.23, Claude Code 2.1.316 at build time.
 
 ## Done when

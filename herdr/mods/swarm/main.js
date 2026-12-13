@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { terminals, panes, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared } from "herdr";
+import { terminals, panes, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
 import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew } from "./logic.js";
 
@@ -34,6 +34,7 @@ export default class Swarm extends View {
     this.input = InputState.new({ placeholder: "Message the swarm… (@name to address, @all for everyone)" });
     this.input.on("submit", (_e, cx) => this.send(cx));
     this.input.on("change", (_e, cx) => cx.notify());
+    if (checking()) return;
     cx.spawn(async (cx) => { await this.reload(); cx.notify(); });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -68,7 +69,7 @@ export default class Swarm extends View {
 
   seen() { return Number(localStorage.getItem(`swarm.seen.${this.current}`) ?? 0); }
   markSeen(seq) { if (seq > this.seen()) localStorage.setItem(`swarm.seen.${this.current}`, String(seq)); }
-  toEnd() { const n = this.visiblePosts().length; if (n) this.scroll.scroll_to_item(n); }
+  toEnd() { const n = this.visiblePosts().length; if (n) this.scroll.scroll_to_item(n - 1); }
   visiblePosts() { return filterPosts(this.board.posts, this.filter); }
 
   pick(id) {
@@ -278,7 +279,7 @@ export default class Swarm extends View {
       .child(item("mi-msg", "Message", null, () => { setShared("swarm.compose", { swarm: id, text: `@${m?.name} ` }); closeOverlay(overlay); }))
       .when(Boolean(m?.live) && m?.role !== "coordinator", (el) => el.child(item("mi-retire", this.confirmRetire ? "Confirm: end its terminal" : "Retire…", t.blocked, (_e, cx) => {
         if (!this.confirmRetire) { this.confirmRetire = true; cx.notify(); return; }
-        this.retire(cx, id, m.name);
+        setShared("swarm.retire", { swarm: id, name: m.name });
         closeOverlay(overlay);
       })));
   }
@@ -294,6 +295,12 @@ export default class Swarm extends View {
       this.input.set_value(compose.text);
       this.tab = "board";
       cx.timer.after(50, () => this.input.focus());
+    }
+    // A "Retire" confirmed in the popup runs here: the popup's own tasks die with it.
+    const retire = shared("swarm.retire");
+    if (retire && meta && retire.swarm === meta.id) {
+      setShared("swarm.retire", null);
+      this.retire(cx, meta.id, retire.name);
     }
     const root = v_flex().id("root").size_full().min_h(0).bg(t.surface).text_color(t.foreground);
     if (!meta) return root.child(this.empty(t));

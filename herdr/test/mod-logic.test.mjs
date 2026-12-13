@@ -2,6 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew } from "../mods/swarm/logic.js";
 
+test("parseBoard folds delivery records into their post", () => {
+  const r = parseBoard('{"seq":1,"at":1,"from":"a","to":["b","c"],"kind":"note","text":"x","undelivered":["b","c"]}\n{"kind":"delivery","for":1,"delivered":["b"]}\n');
+  assert.equal(r.posts.length, 1);
+  assert.deepEqual([r.posts[0].delivered, r.posts[0].undelivered], [["b"], ["c"]]);
+});
+
 test("parseBoard skips bad lines and sorts by time", () => {
   const r = parseBoard('{"seq":2,"at":20,"from":"b","to":[],"kind":"note","text":"y"}\n{"seq":1,"at":10,"from":"a","to":[],"kind":"note","text":"x"}\nnope\n');
   assert.deepEqual(r.posts.map((p) => p.seq), [1, 2]);

@@ -11,7 +11,7 @@ const find = (t) => state.terminals.find((x) => x.address === t || x.name === t)
 const [cmd, ...rest] = args;
 const plain = rest.filter((a) => a !== "--json");
 switch (cmd) {
-  case "get": { const t = find(plain[0]); if (!t) { process.stderr.write("no such terminal\n"); process.exit(1); } out(t); break; }
+  case "get": { if (state.getFails) { process.stderr.write("core unreachable\n"); process.exit(1); } const t = find(plain[0]); if (!t) { process.stderr.write("no such terminal\n"); process.exit(1); } out(t); break; }
   case "ls": {
     const want = [];
     for (let i = 0; i < plain.length; i++) if (plain[i] === "--label") want.push(plain[++i]);
@@ -19,7 +19,13 @@ switch (cmd) {
     // Like the real hc: ls is a summary without labels or status objects; `get` has them.
     out({ terminals: ts.map(({ labels, status, ...rest }) => ({ ...rest, status: typeof status === "string" ? status : status?.state })) }); break;
   }
-  case "send": { const t = find(plain[0]); if (!t || (state.sendFail ?? []).includes(t.address)) { process.stderr.write("blocked\n"); process.exit(1); } out({ sent: true }); break; }
+  case "send": {
+    const t = find(plain[0]);
+    // A concurrent worker appending to the board while a send is waiting on a draft.
+    if (process.env.FAKE_HC_APPEND_ON_SEND) { const [file, line] = process.env.FAKE_HC_APPEND_ON_SEND.split("::"); fs.appendFileSync(file, line + "\n"); }
+    if (!t || (state.sendFail ?? []).includes(t.address)) { process.stderr.write("blocked\n"); process.exit(1); }
+    out({ sent: true }); break;
+  }
   case "run": {
     const labels = {}; let name = null, cwd = null;
     for (let i = 0; i < plain.length; i++) {

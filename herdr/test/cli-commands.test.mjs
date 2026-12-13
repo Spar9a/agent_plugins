@@ -26,6 +26,7 @@ const swarm = (args, env = {}) =>
 const swarmDirs = () => fs.readdirSync(home);
 const readJson = (id) => JSON.parse(fs.readFileSync(path.join(home, id, "swarm.json"), "utf8"));
 const board = (id) => fs.readFileSync(path.join(home, id, "board.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const posts = (id) => JSON.parse(swarm(["board", "--swarm", id, "--json"], { HC_TERMINAL_ID: "" }).stdout);
 const newSwarm = () => { const r = swarm(["new", "Date utils", "--cwd", tmp]); assert.equal(r.status, 0, r.stderr); return swarmDirs()[0]; };
 
 test("new creates folder, labels caller, posts system note", () => {
@@ -46,7 +47,7 @@ test("post routes to mentioned live members and records undelivered", () => {
   ] });
   const r = swarm(["post", "@parser @docs please sync"]);
   assert.equal(r.status, 0, r.stderr);
-  const p = board(id)[1];
+  const p = posts(id)[1];
   assert.equal(p.seq, 2); assert.equal(p.from, "coordinator"); assert.deepEqual(p.to, ["parser", "docs"]);
   assert.deepEqual(p.delivered, ["parser"]); assert.deepEqual(p.undelivered, ["docs"]);
   assert.ok(hcLog().some((a) => a[0] === "send" && a[1] === "t2" && a[2] === "@parser board #2 from @coordinator: @parser @docs please sync"));
@@ -69,7 +70,7 @@ test("add runs hc run with labels and posts assign", () => {
   assert.ok(run.includes(`swarm=${id}`) && run.includes("swarm.name=parser") && run.includes("swarm.role=worker") && run.includes("swarm.model=opus"));
   const dash = run.indexOf("--");
   assert.deepEqual(run.slice(dash + 1, dash + 7), ["claude", "--model", "opus", "--permission-mode", "acceptEdits", "--allowedTools"]);
-  assert.deepEqual(run.slice(dash + 7, dash + 9), ["Bash(swarm:*)", "--"]);
+  assert.deepEqual(run.slice(dash + 7, dash + 9), ["Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)", "--"]);
   const first = run[run.length - 1];
   assert.ok(first.startsWith("# Swarm worker protocol"), first.slice(0, 40));
   assert.ok(first.endsWith("Own src/parse.js. Run npm test."));
@@ -128,11 +129,99 @@ test("a report without a mention goes to the coordinator", () => {
   for (const text of ["DONE parsing works", "BLOCKED need the schema", "QUESTION which format?"]) {
     const r = swarm(["post", "--as", "parser", text]);
     assert.equal(r.status, 0, r.stderr);
-    const p = board(id).at(-1);
+    const p = posts(id).at(-1);
     assert.deepEqual(p.to, ["coordinator"], text);
     assert.deepEqual(p.delivered, ["coordinator"], text);
   }
   const note = swarm(["post", "--as", "parser", "just a note"]);
   assert.equal(note.status, 0);
-  assert.deepEqual(board(id).at(-1).to, []);
+  assert.deepEqual(posts(id).at(-1).to, []);
+});
+
+const members2 = (id) => [
+  { address: "t1", labels: { swarm: id, "swarm.name": "coordinator", "swarm.role": "coordinator" }, state: "live", status: { state: "working" } },
+  { address: "t2", name: "parser", labels: { swarm: id, "swarm.name": "parser", "swarm.role": "worker" }, state: "live", status: { state: "idle" } },
+  { address: "t3", name: "docs", labels: { swarm: id, "swarm.name": "docs", "swarm.role": "worker" }, state: "live", status: { state: "blocked" } },
+];
+
+test("post assigns seq and appends before delivering; delivery is a record, not a rewrite", () => {
+  const id = newSwarm();
+  setState({ terminals: members2(id) });
+  const file = path.join(home, id, "board.jsonl");
+  const racer = JSON.stringify({ seq: 99, at: 1, from: "racer", to: [], kind: "note", text: "appended mid-send" });
+  const r = swarm(["post", "@parser hi"], { FAKE_HC_APPEND_ON_SEND: `${file}::${racer}` });
+  assert.equal(r.status, 0, r.stderr);
+  const lines = fs.readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const idx = lines.findIndex((l) => l.seq === 2 && l.kind === "note");
+  assert.ok(idx >= 0, "the post line");
+  assert.ok(lines.some((l) => l.seq === 99), "the concurrent line survives");
+  assert.ok(lines.findIndex((l) => l.seq === 99) > idx, "post was appended before the send ran");
+  const parsed = JSON.parse(swarm(["board", "--json"]).stdout).find((p) => p.seq === 2);
+  assert.deepEqual(parsed.delivered, ["parser"]);
+});
+
+test("redeliver keeps posts appended while it runs", () => {
+  const id = newSwarm();
+  setState({ sendFail: ["t3"], terminals: members2(id) });
+  swarm(["post", "@docs please"]);
+  setState({ terminals: members2(id).map((t) => (t.address === "t3" ? { ...t, status: { state: "idle" } } : t)) });
+  const file = path.join(home, id, "board.jsonl");
+  const racer = JSON.stringify({ seq: 77, at: 5, from: "racer", to: [], kind: "note", text: "during redeliver" });
+  const r = swarm(["redeliver"], { FAKE_HC_APPEND_ON_SEND: `${file}::${racer}` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /redelivered 1/);
+  const posts = JSON.parse(swarm(["board", "--json"]).stdout);
+  assert.ok(posts.some((p) => p.seq === 77), "concurrent post kept");
+  const p = posts.find((p) => p.seq === 2);
+  assert.deepEqual([p.delivered, p.undelivered], [["docs"], []]);
+});
+
+test("an unlabeled hc terminal cannot post into a live swarm, and hc failures are errors", () => {
+  const id = newSwarm();
+  setState({ terminals: [{ address: "t1", labels: {}, state: "live" }, ...members2(id).slice(1)] });
+  const r = swarm(["post", "DONE I am a stranger"]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /not in a swarm/);
+  const ok = swarm(["post", "--swarm", id, "--as", "parser", "DONE fine"]);
+  assert.equal(ok.status, 0, ok.stderr);
+  setState({ getFails: true, terminals: members2(id) });
+  const bad = swarm(["post", "--swarm", id, "DONE x"]);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /core unreachable/);
+});
+
+test("you is only ever explicit", () => {
+  const id = newSwarm();
+  setState({ terminals: members2(id) });
+  const r = swarm(["post", "--swarm", id, "hello"], { HC_TERMINAL_ID: "t2" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(posts(id).at(-1).from, "parser");
+  const shell = swarm(["post", "--swarm", id, "hello from a shell"], { HC_TERMINAL_ID: "" });
+  assert.equal(shell.status, 0, shell.stderr);
+  assert.equal(posts(id).at(-1).from, "you");
+  setState({ terminals: [...members2(id), { address: "t9", labels: {}, state: "live" }] });
+  const other = swarm(["post", "--swarm", id, "who am i"], { HC_TERMINAL_ID: "t9" });
+  assert.equal(other.status, 2, other.stderr);
+  assert.match(other.stderr, /--as/);
+  const unknown = swarm(["post", "--swarm", id, "who am i"], { HC_TERMINAL_ID: "t404" });
+  assert.equal(unknown.status, 1);
+});
+
+test("bypassPermissions needs an explicit opt-in", () => {
+  newSwarm();
+  const r = swarm(["add", "w1", "--permission-mode", "bypassPermissions", "--", "x"]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /SWARM_ALLOW_BYPASS/);
+  const ok = swarm(["add", "w1", "--permission-mode", "bypassPermissions", "--", "x"], { SWARM_ALLOW_BYPASS: "1" });
+  assert.equal(ok.status, 0, ok.stderr);
+});
+
+test("an undelivered brief is recorded as undelivered", () => {
+  const id = newSwarm();
+  setState({ firstMessageFails: true, terminals: [{ address: "t1", labels: { swarm: id, "swarm.name": "coordinator", "swarm.role": "coordinator" }, state: "live", status: { state: "working" } }] });
+  const r = swarm(["add", "w1", "--", "brief"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /NOT delivered/);
+  const p = board(id).at(-1);
+  assert.deepEqual([p.delivered, p.undelivered], [[], ["w1"]]);
 });

@@ -39,19 +39,30 @@ function swarmId(title, date = new Date()) {
   return s ? `${stamp}-${s}` : stamp;
 }
 
-/** board.jsonl text -> { posts, bad }. Bad lines are counted, never fatal. */
+/** board.jsonl text -> { posts, bad }. Bad lines are counted, never fatal.
+ *  A `{kind: "delivery", for: seq, delivered, undelivered}` line updates the post it names,
+ *  so delivery never rewrites the append-only file. */
 function parseBoard(text) {
   const posts = [];
+  const deliveries = [];
   let bad = 0;
   for (const line of (text ?? "").split("\n")) {
     if (!line.trim()) continue;
     try {
       const p = JSON.parse(line);
-      if (typeof p !== "object" || p === null || typeof p.seq !== "number") throw new Error("shape");
-      posts.push({ seq: p.seq, at: p.at ?? 0, from: p.from ?? "?", to: p.to ?? [], kind: p.kind ?? "note", text: p.text ?? "", delivered: p.delivered ?? [], undelivered: p.undelivered ?? [] });
+      if (typeof p !== "object" || p === null) throw new Error("shape");
+      if (p.kind === "delivery") { if (typeof p.for !== "number") throw new Error("shape"); deliveries.push(p); continue; }
+      if (typeof p.seq !== "number") throw new Error("shape");
+      posts.push({ seq: p.seq, at: p.at ?? 0, from: p.from ?? "?", to: p.to ?? [], kind: p.kind ?? "note", text: p.text ?? "", delivered: [...(p.delivered ?? [])], undelivered: [...(p.undelivered ?? [])] });
     } catch {
       bad++;
     }
+  }
+  for (const d of deliveries) {
+    const p = posts.find((x) => x.seq === d.for);
+    if (!p) continue;
+    for (const n of d.delivered ?? []) { p.undelivered = p.undelivered.filter((x) => x !== n); if (!p.delivered.includes(n)) p.delivered.push(n); }
+    for (const n of d.undelivered ?? []) if (!p.delivered.includes(n) && !p.undelivered.includes(n)) p.undelivered.push(n);
   }
   posts.sort((a, b) => a.at - b.at || a.seq - b.seq);
   return { posts, bad };
@@ -90,6 +101,7 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 
 const ROLES = new Set(["worker", "verifier", "monitor"]);
+const WORKER_TOOLS = "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)";
 const swarmHome = () => process.env.SWARM_HOME || path.join(os.homedir(), ".herdr", "swarms");
 const myTerminal = () => process.env.HC_TERMINAL_ID || null;
 
@@ -122,20 +134,23 @@ function listSwarms() {
   return fs.readdirSync(swarmHome()).filter((d) => fs.existsSync(metaPath(d))).sort().reverse().map((d) => { try { return readMeta(d); } catch { return null; } }).filter(Boolean);
 }
 
-/** The caller's own terminal as hc sees it (null outside hc or when hc fails). */
+/** The caller's own terminal as hc sees it; null outside hc. An hc failure is an error:
+ *  guessing who we are would let a worker speak as someone else. */
 let selfCache;
 function selfTerminal() {
   if (selfCache !== undefined) return selfCache;
   const me = myTerminal();
-  selfCache = me ? (hc(["get", me]).data ?? null) : null;
-  return selfCache;
+  if (!me) return (selfCache = null);
+  const r = hc(["get", me]);
+  if (!r.ok || !r.data) throw new HcError(`cannot read this terminal (${me}) from hc: ${(r.err || r.out).trim() || "no answer"}`);
+  return (selfCache = r.data);
 }
 
+/** --swarm, $SWARM_ID, the caller's own label; a plain shell (no HC_TERMINAL_ID) gets the newest live swarm. */
 function currentSwarm(flags) {
   if (flags.swarm) return String(flags.swarm);
   if (process.env.SWARM_ID) return process.env.SWARM_ID;
-  const mine = selfTerminal()?.labels?.swarm;
-  if (mine) return mine;
+  if (myTerminal()) return selfTerminal()?.labels?.swarm ?? null;
   return listSwarms().find((m) => m.status === "live")?.id ?? null;
 }
 
@@ -163,37 +178,70 @@ function allMembers(id) {
   return [...live, ...retired].map((m) => ({ ...m, state: memberState(m.status, m.live) }));
 }
 
-/** Who the caller posts as: --as, else its own swarm.name label, else "you". */
+/** Who the caller posts as: --as, else its own swarm.name label. "you" is a person at a plain
+ *  shell (no HC_TERMINAL_ID) or an explicit --as you; an hc terminal outside the swarm must say. */
 function selfName(id, flags) {
   if (flags.as) return String(flags.as);
+  if (!myTerminal()) return "you";
   const t = selfTerminal();
   if (t?.labels?.swarm === id && t.labels["swarm.name"]) return t.labels["swarm.name"];
-  return "you";
+  throw new Usage(`this terminal (${myTerminal()}) is not a member of ${id}; pass --as <name> (or --as you for the person)`);
 }
 
 const deliveryText = (name, seq, from, text) => `@${name} board #${seq} from @${from}: ${text}`;
 
-/** Appends a post, delivering it to its recipients first. Returns the written post. */
-function post(id, { from, text, kind, to, deliverTo, skipDelivery = false }) {
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Serializes seq assignment and the append across processes with a lock directory. */
+function withLock(id, fn) {
+  const lock = path.join(dir(id), ".lock");
+  for (let i = 0; i < 300; i++) {
+    try {
+      fs.mkdirSync(lock);
+      try { return fn(); } finally { try { fs.rmdirSync(lock); } catch { /* gone */ } }
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 5000) fs.rmdirSync(lock); } catch { /* raced */ }
+      sleep(10);
+    }
+  }
+  throw new HcError("the board is locked by another process");
+}
+
+/** Appends a delivery record for a post (append-only; parseBoard folds it in). */
+function recordDelivery(id, seq, delivered, undelivered = []) {
+  if (!delivered.length && !undelivered.length) return;
+  fs.appendFileSync(boardPath(id), JSON.stringify({ kind: "delivery", for: seq, at: Date.now(), delivered, undelivered }) + "\n");
+}
+
+/** Appends a post first (seq and time under the lock), then delivers it and records the
+ *  outcome. Returns the post as the board now shows it. */
+function post(id, { from, text, kind, to, delivered: preDelivered, undelivered: preUndelivered, skipDelivery = false }) {
   const members = liveMembers(id);
   const k = kind ?? kindOf(text);
   let recipientsOf = to ?? mentions(text);
   // A report nobody is addressed to is for the coordinator.
   if (!recipientsOf.length && (k === "done" || k === "blocked" || k === "question") && from !== "coordinator") recipientsOf = ["coordinator"];
-  const seq = readBoard(id).posts.length + 1;
-  const delivered = [];
-  const undelivered = [];
+  const p = withLock(id, () => {
+    const seq = readBoard(id).posts.reduce((m, x) => Math.max(m, x.seq), 0) + 1;
+    const line = { seq, at: Date.now(), from, to: recipientsOf, kind: k, text, delivered: preDelivered ?? [], undelivered: preUndelivered ?? [] };
+    fs.appendFileSync(boardPath(id), JSON.stringify(line) + "\n");
+    return line;
+  });
   let skip = [];
   if (!skipDelivery) {
     const r = recipients({ from, to: recipientsOf }, members);
     skip = r.skip;
+    const delivered = [];
+    const undelivered = [];
     for (const m of r.deliver) {
-      const sent = hc(["send", m.address, deliveryText(m.name, seq, from, text)]);
+      const sent = hc(["send", m.address, deliveryText(m.name, p.seq, from, text)]);
       (sent.ok ? delivered : undelivered).push(m.name);
     }
+    recordDelivery(id, p.seq, delivered, undelivered);
+    p.delivered = [...p.delivered, ...delivered];
+    p.undelivered = [...p.undelivered, ...undelivered];
   }
-  const p = { seq, at: Date.now(), from, to: recipientsOf, kind: k, text, delivered: deliverTo ?? delivered, undelivered };
-  fs.appendFileSync(boardPath(id), JSON.stringify(p) + "\n");
   return { post: p, skip };
 }
 
@@ -296,9 +344,10 @@ function cmdAdd(pos, flags, brief) {
   const model = flags.model ? String(flags.model) : null;
   const first = `${protocolText("worker", { name, title: meta.title, id, role })}\n\n## Your brief\n\n${brief}`;
   const perm = flags["permission-mode"] ? String(flags["permission-mode"]) : null;
-  // Workers report with `swarm post`; without this every post would be a permission prompt.
+  if (perm === "bypassPermissions" && !process.env.SWARM_ALLOW_BYPASS) throw new Usage("--permission-mode bypassPermissions is the person's call: set SWARM_ALLOW_BYPASS=1 to allow it");
+  // Workers may only read and post; starting, retiring or ending stays a prompt.
   // --allowedTools is variadic: the prompt goes after `--` or it is read as a tool name.
-  const argv = ["claude", ...(model ? ["--model", model] : []), ...(perm ? ["--permission-mode", perm] : []), "--allowedTools", "Bash(swarm:*)", "--", first];
+  const argv = ["claude", ...(model ? ["--model", model] : []), ...(perm ? ["--permission-mode", perm] : []), "--allowedTools", WORKER_TOOLS, "--", first];
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, ...(model ? [`swarm.model=${model}`] : [])];
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : meta.cwd;
   const args = ["run", "--bg", "--outlive-parent", "--name", name, "--cwd", cwd];
@@ -309,8 +358,8 @@ function cmdAdd(pos, flags, brief) {
   const address = r.data?.address ?? name;
   const got = hc(["get", address]).data;
   const sent = got?.first_message?.sent ?? r.data?.first_message?.sent;
-  if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${got?.first_message?.reason ?? "unknown reason"}); hc read ${address}, then swarm post "@${name} <brief>"\n`);
-  post(id, { from: selfName(id, flags), text: brief, kind: "assign", to: [name], deliverTo: [name], skipDelivery: true });
+  if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${got?.first_message?.reason ?? "unknown reason"}); hc read ${address}, resolve it, then swarm redeliver\n`);
+  post(id, { from: selfName(id, flags), text: brief, kind: "assign", to: [name], delivered: sent === false ? [] : [name], undelivered: sent === false ? [name] : [], skipDelivery: true });
   return `@${name} started as ${address} (${role}${model ? `, ${model}` : ""})`;
 }
 
@@ -333,17 +382,15 @@ function cmdRedeliver(_pos, flags) {
   let count = 0;
   for (const p of posts) {
     if (!p.undelivered.length) continue;
-    for (const name of [...p.undelivered]) {
+    const got = [];
+    for (const name of p.undelivered) {
       const m = members.find((x) => x.name === name);
       if (!m || m.status === "blocked" || m.status === "error") continue;
-      if (hc(["send", m.address, deliveryText(name, p.seq, p.from, p.text)]).ok) {
-        p.undelivered = p.undelivered.filter((n) => n !== name);
-        p.delivered.push(name);
-        count++;
-      }
+      if (hc(["send", m.address, deliveryText(name, p.seq, p.from, p.text)]).ok) got.push(name);
     }
+    recordDelivery(id, p.seq, got);
+    count += got.length;
   }
-  fs.writeFileSync(boardPath(id), posts.map((p) => JSON.stringify(p)).join("\n") + (posts.length ? "\n" : ""));
   return `redelivered ${count}`;
 }
 
@@ -432,7 +479,8 @@ function cmdOpen(_pos, flags) {
 function cmdProtocol(pos, flags) {
   const role = pos[0];
   if (role !== "worker" && role !== "coordinator") throw new Usage("usage: swarm protocol worker|coordinator [--name NAME]");
-  const id = currentSwarm(flags);
+  let id = null;
+  try { id = currentSwarm(flags); } catch { id = null; }
   const meta = id && fs.existsSync(metaPath(id)) ? readMeta(id) : {};
   return protocolText(role, { name: flags.name, title: meta.title, id });
 }

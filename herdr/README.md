@@ -105,12 +105,18 @@ read with a reduced version of t3code's parser.
 
 ## Caveats
 
-- Workers start as `claude --permission-mode <m> --allowedTools "Bash(swarm:*)"`; everything else
-  follows Claude Code's normal permissions. A worker waiting on a prompt shows under **Needs you**.
+- Workers start as `claude [--permission-mode <m>] --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"`,
+  so they can read and post without prompts; starting, retiring or ending stays a prompt, and
+  everything else follows Claude Code's normal permissions. `--permission-mode bypassPermissions`
+  is refused unless you set `SWARM_ALLOW_BYPASS=1` yourself. A worker waiting on a prompt shows
+  under **Needs you**.
+- Identity is never guessed: an hc terminal posts as its own label, a terminal outside the swarm
+  must pass `--as <name>`, and `@you` is a plain shell or `--as you` (what the panel uses).
 - A post to a blocked member is not forced; it is recorded as undelivered and `swarm redeliver`
   retries once the member is free.
 - Local machine only; remote `hc` machines are not handled yet.
-- Two members posting in the same instant can share a `seq`; the board sorts by time.
+- The board is append-only: posts and their delivery outcomes are separate lines, and a lock
+  directory gives each post its own `seq`, so nothing is lost when members post at once.
 - Graph view and per-worker worktrees are not built yet. Workers share the workspace; the
   coordinator splits work by file.
 
