@@ -35,13 +35,24 @@ skill that turns `/swarm <task>` into a swarm.
   - A compose row (44px, 1px `border` on top): an input "Message the swarm… (@name to address,
     @all for everyone)" (30px, 8px radius, `background`, `input` border) and a **Post** button
     (`solid` once there is text, else `raised`/`dim`); a spinner replaces it while posting.
+- **Header tabs** are **Board** / **Members** / **Config**.
+- **Config tab**: an input "Describe the task for a new swarm…" with a **Start swarm** button
+  (`solid` once there is text; a spinner while it runs), one dim line of explanation, a "Roles"
+  heading, then one 30px row per role: the name (12.5px medium), a harness pill (`accent` when
+  installed, `working` with "not installed", `blocked` with "unknown harness"), the model (10.5px
+  dim), and `default` or `custom` at the right. "+ Add role" under them. A footer line names the
+  files. Clicking a role opens the role dialog (600×640, `popover` background): "Role: <name>" with
+  "built-in default" or "custom", Harness as chips (one per harness; uninstalled ones say so;
+  tooltip: the launch command), Model and Args inputs side by side, Description, a 12-row Prompt
+  textarea, then Reset to default (built-in with an override) or Delete role (custom; two clicks)
+  on the left and Cancel / Save on the right. Esc closes. A new role adds a Name input on top.
 - **Members tab**: groups in order Active (`working` heading), Needs you (`blocked`), Standing by,
   Retired (folded by default, chevron), each heading 11px medium with the count. Rows (30px,
   8px radius): the dot, `@name` (12.5px medium; `dim` when retired), a role pill unless the role
   is `worker` (coordinator in `accent`, others `muted`), the model in 10.5px dim, then at the
   right a spinner while working and the status word with the time in that status ("working ·
   4m", "needs you", "finished", "idle", "starting", "retired · 2h ago"; `blocked` color when it
-  needs you).
+  needs you). The harness name (10.5px muted) follows the role pill.
 - **Empty state**: the mod's icon, "No swarm yet", "In a Claude Code session inside Herdr, type
   /swarm <task>." centered.
 - **Right-click menu** on a member (a popup of the same mod, 200×124): `@name · role · address`
@@ -83,14 +94,25 @@ skill that turns `/swarm <task>` into a swarm.
   `{kind: "delivery", for: seq, delivered, undelivered}` appended after each send (the file is
   never rewritten; both parsers fold records into their post). A post is appended under a
   `.lock` directory (seq = highest seq + 1) before any `hc send` runs; `swarm.json`
-  `{id, title, created, cwd, coordinator, status, retired}`. Roster: `hc ls --label swarm=<id>`
-  then `hc get` per terminal for labels (`swarm.name`, `swarm.role`, `swarm.model`). Delivery:
-  `hc send <addr> "@<name> board #<seq> from @<from>: <text>"`. Workers:
-  `hc run --bg --outlive-parent --name <name> --cwd <dir> --label … -- claude [--model M]
-  [--permission-mode M] --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*)
-  Bash(swarm protocol:*)" -- "<worker protocol + brief>"`. Starting, retiring or ending stays a
-  permission prompt for a worker; `--permission-mode bypassPermissions` is refused unless
-  `SWARM_ALLOW_BYPASS=1` is set by the person.
+  `{id, title, created, cwd, coordinator, status, retired}`; `first-<name>.md` keeps a first
+  message that did not arrive until `redeliver` resends it whole. Roster: `hc ls --label swarm=<id>`
+  then `hc get` per terminal for labels (`swarm.name`, `swarm.role`, `swarm.harness`,
+  `swarm.model`). Delivery: `hc send <addr> "@<name> board #<seq> from @<from>: <text>"`.
+- Config: `~/.herdr/swarm/roles/<role>.md` (frontmatter `harness`, `model`, `args`,
+  `description`; body = prompt; a missing file means the built-in) and `harnesses.json` merged
+  over the built-in table (`command`, `modelFlag` like `--model M` or `env:GOOSE_MODEL`,
+  `workerArgs`, `coordinatorArgs`, optional `coordinatorCommand`). `swarm config --json` and
+  `swarm harnesses --json` feed the panel; `swarm config set <role> --json '{…}'` writes.
+- Launch: every member goes through a per-launch herdr-core template
+  `~/.config/herdr-core/templates/swarm-<name>-<pid>.md` (frontmatter `command` = harness command +
+  model flag + the kind's args + the role's args; body = role prompt + the worker or coordinator
+  protocol), `hc run --bg --outlive-parent --name <name> --cwd <dir> --label … <template>
+  "<identity line + brief>"`, template removed after. `swarm start` makes the swarm, launches the
+  `coordinator` role the same way with the task, then `herdr-app do terminal.keep {place: tab}`,
+  polls `herdr-app ls` for its tab, renames it "Swarm: <title>" and splits the panel beside it.
+  Claude workers get `--allowedTools` for `swarm post/board/members/protocol`; Codex gets
+  `-a never -s workspace-write` with network on and `~/.herdr` writable; `--permission-mode
+  bypassPermissions` is refused unless `SWARM_ALLOW_BYPASS=1` is set by the person.
 - `skills/swarm/SKILL.md`: the coordinator protocol for Claude Code; `swarm protocol worker`
   prints what every worker is told.
 - `install.sh` / `uninstall.sh`; `node --test` with a fake `hc` in `fixtures/`.
@@ -115,6 +137,17 @@ skill that turns `/swarm <task>` into a swarm.
   A Retire confirmed in the popup is handed to the pane copy through the shared key
   `swarm.retire`, because closing the popup cancels the popup copy's own tasks.
 - Follow uses `scroll_to_item(n - 1)` (zero-based last post); it was not clicked through in the app.
+- hc's template `command` parser strips double quotes: a TOML array for Codex must sit inside
+  single quotes (`-c 'sandbox_workspace_write.writable_roots=["…"]'`).
+- `terminal.keep` answers `{pending: true}` before the tab exists; `swarm start` polls `herdr-app
+  ls` up to 5s for the terminal's tab and pane before renaming and splitting.
+- Members inherit herdr-core's environment: agents logged in only through an interactive shell's
+  exports fail on their first turn (pi "No API key", Codex account/model errors). Codex's
+  "Hooks need review" dialog is not detected as `blocked` by Herdr; the member shows "starting".
+- Installed detection runs `which` in the caller's PATH; inside Herdr that PATH can miss
+  user-local install dirs.
+- Verified end to end: Claude workers and a Claude coordinator from `swarm start`; Codex and pi
+  launched and received the first message but could not answer on this machine (environment).
 - Local machine only. Herdr 0.1.21, hc 0.1.23, Claude Code 2.1.316 at build time.
 
 ## Done when
@@ -131,3 +164,9 @@ skill that turns `/swarm <task>` into a swarm.
 - `swarm retire w1` moves `@w1` to Retired and posts a `SYSTEM` note; `swarm done` turns the header
   dot `done`.
 - With the Herdr window closed, `swarm post` between two terminals still delivers.
+- `swarm config set worker --json '{"harness":"codex"}'` then `swarm add w1 -- brief` writes a
+  template whose command starts with `codex --no-daemon` and labels the member `swarm.harness=codex`;
+  the Config tab shows `worker · codex · custom`.
+- **Start swarm** with the default roles opens a new tab "Swarm: <title>" with a Claude coordinator
+  and the panel beside it; the coordinator's first message starts with the coordinator prompt and
+  names the swarm id.
