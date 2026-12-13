@@ -10,8 +10,13 @@ skill that turns `/swarm <task>` into a swarm.
 
 ## What you see
 
-- A pane (opened by `swarm open` beside the coordinator's terminal, `tab.new {mod: "swarm"}`,
-  or the palette entry **Swarm board** via `mod.open`), `surface` background.
+- A pane (opened by `swarm open` beside the coordinator's terminal) or a tab of its own (the
+  palette entry **Swarm** runs `tab.new {name: "Swarm", mod: "swarm"}`; `swarm open --tab` selects
+  an existing tab named "Swarm" with no terminals in the shown space, else makes one), `surface`
+  background. From 900px wide (a tab) the layout is two columns: the Board with its compose row on
+  the left, and on the right (420px) "Members" over "Config", each with an 11px dim heading and
+  1px `border` lines between; the header then shows no Board / Members / Config tabs. Narrower,
+  the three tabs.
 - **Header** (10px side padding, 1px `border` under it): an 8px dot (`working`, pulsing opacity
   0.35→1 over 1200ms while any member is Active; `done` when the swarm is done; else `dim`), the
   swarm title (13px semibold, tooltip: its id), and when several swarms exist `‹ 1/2 ›` (13px dim
@@ -109,7 +114,8 @@ skill that turns `/swarm <task>` into a swarm.
   protocol), `hc run --bg --outlive-parent --name <name> --cwd <dir> --label … <template>
   "<identity line + brief>"`, template removed after. `swarm start` makes the swarm, launches the
   `coordinator` role the same way with the task, then `herdr-app do terminal.keep {place: tab}`,
-  polls `herdr-app ls` for its tab, renames it "Swarm: <title>" and splits the panel beside it.
+  polls `herdr-app ls` for its tab, renames it "Swarm: <title>" and, unless a Swarm tab already
+  exists in the shown space, splits the panel beside it.
   Claude workers get `--allowedTools` for `swarm post/board/members/protocol`; Codex gets
   `-a never -s workspace-write` with network on and `~/.herdr` writable; `--permission-mode
   bypassPermissions` is refused unless `SWARM_ALLOW_BYPASS=1` is set by the person.

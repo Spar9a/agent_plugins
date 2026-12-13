@@ -417,3 +417,31 @@ test("control characters never reach a role file or a template", () => {
   assert.ok(front.includes("command: claude --allowedTools") && front.split("\n").filter(Boolean).length === 3, front);
   assert.ok(rest.join("---\n").includes("Prompt with\n---\nrule inside."));
 });
+
+test("open --tab reuses the Swarm tab or makes one", () => {
+  const FAKE_APP = path.join(here, "..", "fixtures", "fake-herdr-app.cjs");
+  const appLog = path.join(tmp, "app.log");
+  const id = newSwarm();
+  fs.writeFileSync(appLog, "");
+  let r = swarm(["open", "--tab"], { SWARM_HERDR_APP: FAKE_APP, FAKE_APP_LOG: appLog, FAKE_APP_LS_READY: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  let calls = fs.readFileSync(appLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((a) => a[0] === "do").map((a) => [a[1], JSON.parse(a[2])]);
+  assert.deepEqual(calls, [["tab.new", { name: "Swarm", mod: "swarm", props: {} }]]);
+  fs.writeFileSync(appLog, "");
+  r = swarm(["open", "--tab"], { SWARM_HERDR_APP: FAKE_APP, FAKE_APP_LOG: appLog, FAKE_APP_LS_READY: "1", FAKE_APP_SWARM_TAB: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  calls = fs.readFileSync(appLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((a) => a[0] === "do").map((a) => [a[1], JSON.parse(a[2])]);
+  assert.deepEqual(calls, [["tab.select", { id: "tabSwarm" }]]);
+  assert.match(r.stdout, /Swarm tab/);
+});
+
+test("start does not split a panel when a Swarm tab already exists", () => {
+  const FAKE_APP = path.join(here, "..", "fixtures", "fake-herdr-app.cjs");
+  const appLog = path.join(tmp, "app.log");
+  fs.writeFileSync(appLog, "");
+  const r = swarm(["start", "Fix", "--cwd", tmp], { HC_TERMINAL_ID: "", SWARM_HERDR_APP: FAKE_APP, FAKE_APP_LOG: appLog, FAKE_APP_LS_READY: "1", FAKE_APP_SWARM_TAB: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  const calls = fs.readFileSync(appLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((a) => a[0] === "do").map((a) => a[1]);
+  assert.ok(calls.includes("terminal.keep") && calls.includes("tab.rename") && !calls.includes("pane.split"), calls.join(","));
+  assert.match(r.stdout, /Swarm tab/);
+});

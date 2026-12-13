@@ -607,7 +607,10 @@ function cmdStart(pos, flags) {
       if (!found) sleep(200);
     }
     if (found?.tab) herdrApp(["do", "tab.rename", JSON.stringify({ id: found.tab, name: `Swarm: ${title}` })]);
-    if (found?.pane) {
+    const hub = findSwarmTab();
+    if (hub?.tab) {
+      lines.push("shown as a Herdr tab; the Swarm tab has the board");
+    } else if (found?.pane) {
       const r = herdrApp(["do", "pane.split", JSON.stringify({ direction: "right", pane: found.pane, mod: "swarm", props: { swarm: id } })]);
       if (r?.pane) herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]);
       lines.push("shown as a Herdr tab with the Swarm panel beside it");
@@ -774,7 +777,30 @@ function herdrApp(args) {
   try { return JSON.parse(r.stdout); } catch { return null; }
 }
 
+/** The management tab: a tab named "Swarm" with no terminals in the shown space. */
+function findSwarmTab() {
+  const ls = herdrApp(["ls"]);
+  if (!ls) return null;
+  const spaces = ls.spaces ?? [];
+  const shown = spaces.find((s) => s.active) ?? spaces[0];
+  const tab = (shown?.tabs ?? []).find((t) => t.name === "Swarm" && (t.terminals ?? []).length === 0);
+  return tab ? { tab: tab.id, space: shown.id } : ls ? { tab: null, space: shown?.id ?? null } : null;
+}
+
+/** Selects the Swarm tab, or makes one. Returns a line for the person, or null without a window. */
+function ensureSwarmTab(props = {}) {
+  const found = findSwarmTab();
+  if (!found) return null;
+  if (found.tab) { herdrApp(["do", "tab.select", JSON.stringify({ id: found.tab })]); return "showing the Swarm tab"; }
+  const r = herdrApp(["do", "tab.new", JSON.stringify({ name: "Swarm", mod: "swarm", props })]);
+  return r && !r.error ? "opened the Swarm tab" : null;
+}
+
 function cmdOpen(_pos, flags) {
+  if (flags.tab) {
+    const line = ensureSwarmTab({});
+    return line ?? "Herdr window not reachable; open it later with: herdr-app do tab.new --name Swarm --mod swarm";
+  }
   const id = requireSwarm(flags);
   const props = { swarm: id };
   const me = myTerminal();
@@ -812,7 +838,8 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
   swarm redeliver                                 retry posts that could not reach a member
   swarm retire <name> [--reason TEXT]             end a member's terminal
   swarm done                                      mark the swarm finished
-  swarm ls | swarm open | swarm protocol worker|coordinator | swarm help
+  swarm open [--tab]                              the panel beside this terminal, or the Swarm management tab
+  swarm ls | swarm protocol worker|coordinator | swarm help
 
 The current swarm is the caller's own (hc labels), else --swarm <id> / $SWARM_ID, else the newest live one.
 Files: ${swarmHome()}/<id>/{swarm.json,board.jsonl}`;

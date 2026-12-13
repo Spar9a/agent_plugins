@@ -9,6 +9,7 @@ import { terminals, panes, focused, run, theme, props, home, exec, readTextFile,
 import * as fs from "fs/promises";
 import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows } from "./logic.js";
 
+const WIDE = 900; // px: a tab's width, where board and members sit side by side
 const KIND_COLOR = { done: "done", blocked: "blocked", question: "blocked", contract: "working", need: "working" };
 const GROUPS = [["active", "Active"], ["needs_you", "Needs you"], ["standing_by", "Standing by"], ["retired", "Retired"]];
 const WORDS = { working: "working", blocked: "needs you", error: "error", idle: "idle", done: "finished" };
@@ -399,7 +400,7 @@ export default class Swarm extends View {
       .children(rows);
   }
 
-  header(t, meta, groups) {
+  header(t, meta, groups, wide = false) {
     const active = groups.active.length;
     const waiting = groups.standing_by.length;
     const needs = groups.needs_you.length;
@@ -419,7 +420,7 @@ export default class Swarm extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(meta.title || meta.id).tooltip(meta.id))
         .when(this.swarms.length > 1, (el) => el.child(h_flex().gap(2).items_center().child(arrow("prev", "‹", -1)).child(div().text_size(10.5).text_color(t.dim).child(`${idx + 1}/${this.swarms.length}`)).child(arrow("next", "›", 1)))))
       .child(h_flex().gap(8).items_center()
-        .child(h_flex().gap(2).child(tab("board", "Board")).child(tab("members", "Members")).child(tab("config", "Config")))
+        .when(!wide, (el) => el.child(h_flex().gap(2).child(tab("board", "Board")).child(tab("members", "Members")).child(tab("config", "Config"))))
         .child(div().flex_1())
         .child(div().text_size(10.5).text_color(meta.status === "done" ? t.done : t.dim).truncate().child(meta.status === "done" ? "done" : counts || "no members")));
   }
@@ -469,11 +470,27 @@ export default class Swarm extends View {
       setShared("swarm.retire", null);
       this.retire(cx, meta.id, retire.name);
     }
-    const root = v_flex().id("root").size_full().min_h(0).bg(t.surface).text_color(t.foreground);
+    const root = v_flex().id("root").size_full().min_h(0).bg(t.surface).text_color(t.foreground)
+      .on_size_change((size, cx) => { const w = Math.round(size.width); if (w !== this.width) { this.width = w; cx.notify(); } });
+    const wide = (this.width ?? 0) >= WIDE;
     if (!meta) return root.child(v_flex().flex_1().min_h(0).child(div().flex_none().child(this.empty(t))).child(this.configView(t, null)));
     const groups = groupMembers(terminals(), meta.retired ?? [], meta.id);
+    if (wide) {
+      // A tab's width: the board beside the members, config under them.
+      return root
+        .child(this.header(t, meta, groups, true))
+        .child(h_flex().flex_1().min_h(0).items_start()
+          .child(v_flex().flex_1().h_full().min_w(0).min_h(0).child(this.boardView(t, meta, groups)))
+          .child(div().w(1).h_full().flex_none().bg(t.border))
+          .child(v_flex().w(420).h_full().flex_none().min_h(0)
+            .child(div().px(10).pt(8).text_size(11).font_medium().text_color(t.dim).child("Members"))
+            .child(v_flex().flex_1().min_h(0).child(this.membersView(t, meta, groups)))
+            .child(div().h(1).flex_none().bg(t.border))
+            .child(div().px(10).pt(8).text_size(11).font_medium().text_color(t.dim).child("Config"))
+            .child(v_flex().flex_1().min_h(0).child(this.configView(t, meta)))));
+    }
     return root
-      .child(this.header(t, meta, groups))
+      .child(this.header(t, meta, groups, false))
       .child(this.tab === "members" ? this.membersView(t, meta, groups) : this.tab === "config" ? this.configView(t, meta) : this.boardView(t, meta, groups));
   }
 }

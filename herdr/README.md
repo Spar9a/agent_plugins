@@ -46,8 +46,11 @@ This puts the mods in `~/.config/herdr-app/mods/swarm` and `mods/usage`, the CLI
 3. The Swarm panel opens beside the coordinator. Watch the **Board**, check **Members**, post
    to the swarm from the box at the bottom (`@name` to address one member).
 
-The panel is also in the command palette (**Swarm board**) and opens as a tab with
-`herdr-app do tab.new --name Swarm --mod swarm`. Use `‹ ›` in its header to switch between swarms.
+**The Swarm tab.** The command palette entry **Swarm** (or `swarm open --tab`) opens the panel as a
+tab of its own, like Usage: wide enough that the Board sits beside Members and Config. Open it once;
+`swarm open --tab` and **Start swarm** reuse it. Beside a coordinator's terminal (`swarm open`) the
+panel is narrow and shows Board / Members / Config as tabs. Use `‹ ›` in its header to switch
+between swarms.
 
 ### Config: roles and harnesses
 
