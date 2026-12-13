@@ -53,3 +53,18 @@ test("memberState", () => {
   assert.equal(memberState(undefined, true), "standing_by");
   assert.equal(memberState("done", false), "retired");
 });
+
+test("worker protocol names the worker and its tools", () => {
+  const { protocolText } = require("../bin/swarm.js");
+  const t = protocolText("worker", { name: "parser", title: "Date utils", id: "x" });
+  assert.ok(t.startsWith("# Swarm worker protocol"));
+  for (const must of ["@parser", "swarm post", "swarm board --mentions parser", "never acknowledge", "DONE", "BLOCKED", "QUESTION @coordinator", "CONTRACT", "NEED", "<hc from=", "do not start agents", "stop at the prompt"])
+    assert.ok(t.toLowerCase().includes(must.toLowerCase()), `missing: ${must}`);
+});
+
+test("coordinator protocol covers the seven steps", () => {
+  const { protocolText } = require("../bin/swarm.js");
+  const t = protocolText("coordinator", { title: "Date utils", id: "x" });
+  for (const must of ["swarm new", "swarm open", "swarm add", "verifier", "hc wait --children any", "never hc send --force", "swarm done", "swarm retire", "does no technical work"])
+    assert.ok(t.toLowerCase().includes(must.toLowerCase()), `missing: ${must}`);
+});
