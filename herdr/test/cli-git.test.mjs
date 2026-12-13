@@ -33,7 +33,7 @@ const worktrees = (cwd) => git(cwd, "worktree", "list", "--porcelain").split("\n
 test("start in a git repo sets up the integration branch and runs the coordinator in its worktree", () => {
   const id = start();
   const g = meta(id).git;
-  assert.deepEqual(g, { repo, base: "main", integration: `swarm/${id}/integration`, worktrees: true });
+  assert.deepEqual(g, { repo, base: "main", integration: `swarm/${id}/integration`, worktrees: true, subdir: "" });
   assert.ok(fs.existsSync(path.join(wt(id, "_integration"), "README.md")));
   assert.equal(git(wt(id, "_integration"), "rev-parse", "--abbrev-ref", "HEAD"), `swarm/${id}/integration`);
   assert.ok(worktrees(repo).includes(fs.realpathSync(wt(id, "_integration"))));
@@ -61,7 +61,7 @@ test("add gives a member its own worktree and branch from the integration tip; -
 test("no worktrees outside a git repo or with --no-worktrees", () => {
   const plain = path.join(tmp, "plain"); fs.mkdirSync(plain);
   const id = start([], plain);
-  assert.deepEqual(meta(id).git, { repo: null, base: null, integration: null, worktrees: false });
+  assert.deepEqual(meta(id).git, { repo: null, base: null, integration: null, worktrees: false, subdir: "" });
   ok(["add", "w1", "--swarm", id, "--", "Do x"]);
   assert.equal(meta(id).members.w1.cwd, plain); assert.equal(meta(id).members.w1.branch, undefined);
   const id2 = start(["--no-worktrees"]);
@@ -104,7 +104,7 @@ test("branches reports ahead/behind/merged/dirty per member and the integration 
   commit(wt(id, "w1"), "a.txt", "a\n", "w1: add a");
   fs.writeFileSync(path.join(wt(id, "w2"), "scratch.txt"), "wip");
   const b = branches(id);
-  assert.deepEqual(b.integration, { branch: `swarm/${id}/integration`, base: "main", ahead_of_base: 0, dirty: false, pr: null });
+  assert.deepEqual(b.integration, { branch: `swarm/${id}/integration`, base: "main", ahead_of_base: 0, dirty: false, worktree: true, pr: null });
   const w1 = b.members.find((m) => m.name === "w1");
   assert.deepEqual([w1.branch, w1.ahead, w1.behind, w1.merged, w1.dirty, w1.subject], [`swarm/${id}/w1`, 1, 0, false, false, "w1: add a"]);
   const w2 = b.members.find((m) => m.name === "w2");
@@ -267,3 +267,94 @@ test("integrator role and pipeline template exist; protocols explain branches an
 function setLive(id, names) {
   fs.writeFileSync(state, JSON.stringify({ terminals: names.map((n, i) => ({ address: `t${i + 2}`, name: n, labels: { swarm: id, "swarm.name": n, "swarm.role": "worker" }, state: "live", status: { state: "idle" } })) }));
 }
+
+// ---------------------------------------------------------------- review fixes
+
+test("an integrator runs in the integration worktree with an integrator protocol, not a worker branch", () => {
+  const id = start();
+  ok(["add", "integrator-1", "--swarm", id, "--role", "integrator", "--", "Merge and verify"]);
+  const rec = meta(id).members["integrator-1"];
+  assert.equal(rec.cwd, wt(id, "_integration")); assert.equal(rec.worktree, wt(id, "_integration")); assert.equal(rec.branch, `swarm/${id}/integration`);
+  assert.ok(!fs.existsSync(wt(id, "integrator-1")));
+  const argv = lastRun().argv;
+  assert.equal(argv[argv.indexOf("--cwd") + 1], wt(id, "_integration"));
+  const tpl = lastRun().template.content;
+  assert.doesNotMatch(tpl, /never merge/i); assert.match(tpl, /integration worktree/); assert.match(tpl, /swarm merge <name>/);
+  assert.deepEqual(branches(id).members.map((m) => m.name), [], "the integration branch is not listed as a member branch");
+  ok(["restart", "integrator-1", "--swarm", id]);
+  const a2 = lastRun().argv; assert.equal(a2[a2.indexOf("--cwd") + 1], wt(id, "_integration"));
+});
+
+test("the coordinator's numbered steps end in swarm finish when the swarm has worktrees", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  const r = swarm(["start", "Second", "--cwd", repo, "--no-tab"]);
+  const coord = lastRun().template.content;
+  const steps = coord.slice(coord.indexOf("# Swarm coordinator protocol"), coord.indexOf("## Branches and merging"));
+  assert.match(steps, /swarm finish/);
+  assert.doesNotMatch(steps, /then `swarm done`/);
+  assert.ok(steps.indexOf("swarm finish") < steps.indexOf("swarm retire"), "retire comes after finish");
+  assert.equal(r.status, 0);
+});
+
+test("branches after archive reports state without recreating the integration worktree; merge/finish prune before re-adding", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  commit(wt(id, "w1"), "a.txt", "a\n", "w1: a");
+  ok(["done", "--swarm", id]); ok(["archive", id]);
+  const b = branches(id);
+  assert.equal(b.integration.worktree, false); assert.equal(b.members[0].merged, false);
+  assert.ok(!fs.existsSync(wt(id, "_integration")));
+  assert.ok(!worktrees(repo).some((w) => w.includes(`/${id}/wt/`)));
+});
+
+test("restart and merge recover a member worktree folder deleted by hand", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  const sha = commit(wt(id, "w1"), "a.txt", "a\n", "w1: a");
+  fs.rmSync(wt(id, "w1"), { recursive: true, force: true });
+  ok(["restart", "w1", "--swarm", id]);
+  assert.equal(git(wt(id, "w1"), "rev-parse", "HEAD"), sha);
+  fs.rmSync(wt(id, "_integration"), { recursive: true, force: true });
+  ok(["merge", "w1", "--swarm", id]);
+  assert.ok(fs.existsSync(path.join(wt(id, "_integration"), "a.txt")));
+});
+
+test("finish from a detached HEAD needs --base", () => {
+  git(repo, "checkout", "-q", "--detach");
+  bareOrigin();
+  const id = start();
+  assert.equal(meta(id).git.base, "HEAD");
+  let r = swarm(["finish", "--swarm", id]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /--base/);
+  r = swarm(["finish", "--swarm", id, "--base", "main"]);
+  assert.equal(r.status, 0, r.stderr);
+  const call = ghLogRows().find((c) => c.args[1] === "create");
+  assert.equal(call.args[call.args.indexOf("--base") + 1], "main");
+});
+
+test("a swarm started in a subfolder keeps that subfolder as every member's cwd", () => {
+  const sub = path.join(repo, "packages", "foo"); fs.mkdirSync(sub, { recursive: true });
+  commit(repo, "packages/foo/x.txt", "x\n", "sub");
+  const id = start([], sub);
+  assert.equal(meta(id).git.subdir, path.join("packages", "foo"));
+  const argv = lastRun().argv;
+  assert.equal(argv[argv.indexOf("--cwd") + 1], path.join(wt(id, "_integration"), "packages", "foo"));
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  assert.equal(meta(id).members.w1.cwd, path.join(wt(id, "w1"), "packages", "foo"));
+  assert.equal(meta(id).members.w1.worktree, wt(id, "w1"));
+  ok(["add", "integrator-1", "--swarm", id, "--role", "integrator", "--", "Merge"]);
+  assert.equal(meta(id).members["integrator-1"].cwd, path.join(wt(id, "_integration"), "packages", "foo"));
+});
+
+test("archive refuses a live swarm unless --force; help lists the branch commands", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  const r = swarm(["archive", id]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /live/);
+  assert.ok(fs.existsSync(wt(id, "w1")));
+  ok(["archive", id, "--force"]);
+  assert.ok(!fs.existsSync(wt(id, "w1")));
+  const help = ok(["help"]);
+  for (const w of ["branches", "merge <name>", "finish", "open-all", "--no-worktrees", "--base"]) assert.ok(help.includes(w), w);
+});

@@ -173,7 +173,7 @@ const BUILTIN_ROLES = {
     prompt: "You are the verifier. You change no files. When the coordinator mentions you, you read the diff, run the verify command named in the plan, and post either DONE PASS or each failure addressed to the worker that owns it, with the exact command and output that shows it.",
   },
   integrator: {
-    harness: "claude", model: "", args: "",
+    harness: "claude", model: "", args: "", integrates: true,
     description: "Owns the integration branch: merges finished branches, resolves conflicts, runs the verify command there.",
     prompt: "You are the integrator. You own the swarm's integration branch and its worktree; you change no member's files. When the coordinator or a worker posts DONE with a branch, you run `swarm merge <name>`; on a CONFLICT you run `swarm merge <name> --keep`, resolve the files in the integration worktree, commit, and post MERGED (or ask the owning worker to rebase and post DONE again when the conflict is in their scope). After each merge you run the verify command the plan names in the integration worktree and post the result: PASS, or each failure addressed to the worker that owns it.",
   },
@@ -190,7 +190,7 @@ const BUILTIN_TEMPLATES = {
   pipeline: { description: "Two workers and an integrator who merges their branches and verifies.", roster: [{ role: "worker", count: 2 }, { role: "integrator", count: 1 }] },
   solo: { description: "The coordinator works alone and adds members as it sees fit.", roster: [] },
 };
-const ROLE_DEFAULTS = { count: 1, reports_to: "coordinator", auto_approve_edits: false, auto_approve_shell: false };
+const ROLE_DEFAULTS = { count: 1, reports_to: "coordinator", auto_approve_edits: false, auto_approve_shell: false, integrates: false };
 const asBool = (v, d = false) => (v == null || v === "" ? d : v === true || String(v).toLowerCase() === "true");
 const asCount = (v, d = 1) => (v == null || v === "" ? d : Number(v));
 
@@ -460,14 +460,14 @@ function loadRoles() {
       const { meta, prompt } = parseRoleFile(fs.readFileSync(roleFile(name), "utf8"));
       const base = BUILTIN_ROLES[name] ?? { harness: "claude", model: "", args: "", description: "", prompt: "" };
       roles[name] = { name, harness: meta.harness || base.harness, model: meta.model ?? base.model, args: meta.args ?? base.args, description: meta.description ?? base.description, prompt: prompt.trim() ? prompt.replace(/\n$/, "") : base.prompt,
-        count: asCount(meta.count, 1), reports_to: name === "coordinator" ? null : (meta.reports_to || "coordinator"), auto_approve_edits: asBool(meta.auto_approve_edits), auto_approve_shell: asBool(meta.auto_approve_shell), source: "custom", file: roleFile(name) };
+        count: asCount(meta.count, 1), reports_to: name === "coordinator" ? null : (meta.reports_to || "coordinator"), auto_approve_edits: asBool(meta.auto_approve_edits), auto_approve_shell: asBool(meta.auto_approve_shell), integrates: asBool(meta.integrates, Boolean(base.integrates)), source: "custom", file: roleFile(name) };
     }
   }
   return roles;
 }
 
 function roleRow(r) {
-  return { name: r.name, harness: r.harness, model: r.model, args: r.args, description: r.description, source: r.source, prompt: r.prompt, count: r.count ?? 1, reports_to: r.reports_to ?? null, auto_approve_edits: Boolean(r.auto_approve_edits), auto_approve_shell: Boolean(r.auto_approve_shell) };
+  return { name: r.name, harness: r.harness, model: r.model, args: r.args, description: r.description, source: r.source, prompt: r.prompt, count: r.count ?? 1, reports_to: r.reports_to ?? null, auto_approve_edits: Boolean(r.auto_approve_edits), auto_approve_shell: Boolean(r.auto_approve_shell), integrates: Boolean(r.integrates) };
 }
 
 /** {name} {objective} {coordinator} {swarm} {title} in a role prompt. */
@@ -509,7 +509,7 @@ function rosterNames(roster) {
 }
 
 /** Writes a per-launch herdr-core template and starts the member through it. */
-function launchMember({ id, title, name, role, kind, harnessName, model, args, cwd, task, labels, branch = null }) {
+function launchMember({ id, title, name, role, kind, harnessName, model, args, cwd, task, labels, branch = null, integrates = false }) {
   const harnesses = loadHarnesses();
   const h = harnesses[harnessName];
   if (!h) throw new Usage(`role "${role}" names an unknown harness "${harnessName}" (known: ${Object.keys(harnesses).join(", ")}); fix it with swarm config set ${role} --json '{"harness":"claude"}', or recreate it in the Harnesses tab`);
@@ -527,7 +527,7 @@ function launchMember({ id, title, name, role, kind, harnessName, model, args, c
   assertOneLine(command, "the launch command");
   const tname = `swarm-${name}-${process.pid}`;
   const gitMeta = meta.git ?? null;
-  const body = `${prompt}\n\n${protocolText(kind, { name, title, id, branch, integration: gitMeta?.worktrees ? gitMeta.integration : null, base: gitMeta?.base ?? null })}`;
+  const body = `${prompt}\n\n${protocolText(kind, { name, title, id, branch, integrates, integration: gitMeta?.worktrees ? gitMeta.integration : null, base: gitMeta?.base ?? null })}`;
   fs.mkdirSync(templatesDir(), { recursive: true });
   const tfile = path.join(templatesDir(), `${tname}.md`);
   fs.writeFileSync(tfile, `---\nname: ${tname}\ndescription: swarm ${id} ${role} @${name}\ncommand: ${command}\n---\n${body}`);
@@ -579,29 +579,45 @@ const wtDir = (id, name) => path.join(dir(id), "wt", name);
 /** Creates the integration branch swarm/<id> from the folder's HEAD, checked out in wt/_integration. */
 function setupGit(id, cwd, { worktrees = true } = {}) {
   const repo = gitTop(cwd);
-  if (!repo || !worktrees) return { repo, base: null, integration: null, worktrees: false };
+  if (!repo || !worktrees) return { repo, base: null, integration: null, worktrees: false, subdir: "" };
   const base = git(repo, ["branch", "--show-current"]).out || "HEAD";
   // Member branches are swarm/<id>/<name>, so the integration branch needs a leaf name of its own.
   const integration = `swarm/${id}/integration`;
+  // A swarm started in a subfolder keeps that subfolder as every member's cwd inside its worktree.
+  const subdir = path.relative(repo, fs.realpathSync(cwd)) || "";
   fs.mkdirSync(path.join(dir(id), "wt"), { recursive: true });
   const r = git(repo, ["worktree", "add", "-q", "-b", integration, wtDir(id, "_integration"), "HEAD"]);
   if (!r.ok) throw new GitError(`could not create the integration worktree (${integration}): ${r.err}`);
-  return { repo, base, integration, worktrees: true };
+  return { repo, base, integration, worktrees: true, subdir };
 }
 
+/** cwd for a member inside its worktree: the swarm's subfolder, when it started in one. */
+const inTree = (g, worktree) => (g?.subdir ? path.join(worktree, g.subdir) : worktree);
+
 /** The member's worktree on swarm/<id>/<name>, created from the integration tip; reused when it exists. */
-function memberWorktree(id, name) {
+function memberWorktree(id, name, { integrates = false } = {}) {
   const g = readMeta(id).git;
   if (!g?.worktrees) return null;
+  if (integrates) { ensureIntegrationWorktree(id, g); return { cwd: inTree(g, wtDir(id, "_integration")), branch: g.integration, worktree: wtDir(id, "_integration"), integrates: true }; }
   const branch = `swarm/${id}/${name}`;
   const worktree = wtDir(id, name);
-  if (fs.existsSync(path.join(worktree, ".git"))) return { cwd: worktree, branch, worktree };
+  if (fs.existsSync(path.join(worktree, ".git"))) return { cwd: inTree(g, worktree), branch, worktree };
   const exists = git(g.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
+  if (exists && !fs.existsSync(worktree)) git(g.repo, ["worktree", "prune"]); // a folder deleted by hand is still registered
   const r = exists && !fs.existsSync(worktree)
     ? (readMeta(id).members?.[name]?.branch === branch ? git(g.repo, ["worktree", "add", "-q", worktree, branch]) : { ok: false, err: `branch ${branch} already exists in ${g.repo} (from an earlier attempt?); delete it or pick another member name` })
     : git(g.repo, ["worktree", "add", "-q", "-b", branch, worktree, g.integration]);
   if (!r.ok) throw new Usage(`could not create the worktree for @${name}: ${r.err}`);
-  return { cwd: worktree, branch, worktree };
+  return { cwd: inTree(g, worktree), branch, worktree };
+}
+
+/** Recreates wt/_integration when it is gone (deleted by hand); refused after archive removed it. */
+function ensureIntegrationWorktree(id, g) {
+  if (fs.existsSync(path.join(wtDir(id, "_integration"), ".git"))) return;
+  if (g.removed) throw new Usage(`swarm ${id} was archived: its worktrees are gone (the branches remain in ${g.repo})`);
+  git(g.repo, ["worktree", "prune"]);
+  const r = git(g.repo, ["worktree", "add", "-q", wtDir(id, "_integration"), g.integration]);
+  if (!r.ok) throw new GitError(`the integration worktree is gone and could not be recreated: ${r.err}`);
 }
 
 /** One member's branch against the integration branch; null when the member has no worktree. */
@@ -622,16 +638,14 @@ function integrationState(id, g) {
   const wtI = wtDir(id, "_integration");
   const meta = readMeta(id);
   const aheadOfBase = g.base && g.base !== "HEAD" ? Number(git(g.repo, ["rev-list", "--count", `${g.base}..${g.integration}`]).out) || 0 : 0;
-  return { branch: g.integration, base: g.base, ahead_of_base: aheadOfBase, dirty: fs.existsSync(wtI) ? git(wtI, ["status", "--porcelain"]).out.trim() !== "" : false, pr: meta.pr ?? null };
+  const hasTree = fs.existsSync(path.join(wtI, ".git"));
+  return { branch: g.integration, base: g.base, ahead_of_base: aheadOfBase, dirty: hasTree ? git(wtI, ["status", "--porcelain"]).out.trim() !== "" : false, worktree: hasTree, pr: meta.pr ?? null };
 }
 
 function requireWorktrees(id) {
   const g = readMeta(id).git;
   if (!g?.worktrees) throw new Usage(`swarm ${id} has no worktrees (not a git folder, or started with --no-worktrees); branch commands do not apply`);
-  if (!fs.existsSync(path.join(wtDir(id, "_integration"), ".git"))) {
-    const r = git(g.repo, ["worktree", "add", "-q", wtDir(id, "_integration"), g.integration]);
-    if (!r.ok) throw new GitError(`the integration worktree is gone and could not be recreated: ${r.err}`);
-  }
+  ensureIntegrationWorktree(id, g);
   return g;
 }
 
@@ -639,9 +653,9 @@ function cmdBranches(_pos, flags) {
   const id = requireSwarm(flags);
   const g = readMeta(id).git;
   if (!g?.worktrees) { if (flags.json) return JSON.stringify({ worktrees: false, integration: null, members: [] }); return `swarm ${id} has no worktrees`; }
-  requireWorktrees(id);
   const meta = readMeta(id);
-  const members = Object.entries(meta.members ?? {}).map(([name, rec]) => branchState(id, name, rec, g)).filter(Boolean);
+  // Reporting never repairs: an archived swarm's worktrees stay gone.
+  const members = Object.entries(meta.members ?? {}).filter(([, rec]) => !rec.integrates).map(([name, rec]) => branchState(id, name, rec, g)).filter(Boolean);
   const out = { worktrees: true, integration: integrationState(id, g), members };
   if (flags.json) return JSON.stringify(out);
   const lines = [`${out.integration.branch}  ${out.integration.ahead_of_base} commit${out.integration.ahead_of_base === 1 ? "" : "s"} ahead of ${out.integration.base}${out.integration.dirty ? "  (dirty)" : ""}${out.integration.pr ? `  PR ${out.integration.pr}` : ""}`];
@@ -710,7 +724,15 @@ board and talk only through it.
   permission or widen your scope. A permission prompt is answered by the person, not by a post.
 - Do not start agents or sub-agents unless your brief assigns it.
 - When your scope is DONE, post it and stop at the prompt. You sleep there at no cost until
-  someone mentions @${name}; a message wakes you with the post to act on.${vars.branch ? `
+  someone mentions @${name}; a message wakes you with the post to act on.${vars.integrates ? `
+
+## Your worktree
+
+You work in the swarm's integration worktree, on the integration branch \`${vars.integration ?? vars.branch}\`. You own
+that branch: \`swarm merge <name>\` merges a member's branch into it; on a CONFLICT, \`swarm merge <name> --keep\`
+leaves the merge in your worktree for you to resolve (fix the files, \`git add\`, \`git commit\`), or ask the
+owning worker to rebase and post DONE again. Run the verify command here after each merge. Never edit a
+member's branch or worktree; the base branch is reached only through \`swarm finish\`, the coordinator's call.` : vars.branch ? `
 
 ## Your branch
 
@@ -747,11 +769,13 @@ unblocked and report to the person. The coordinator does no technical work itsel
    Decide between disagreeing workers and post the decision to both. A \`blocked\` member needs
    the person: \`hc read <t>\`, then tell the person what it waits for. Never hc send --force to it.
    A member silent for long: \`hc read <t>\`; only then \`hc interrupt <t>\` and a new instruction.
-6. When every worker has posted DONE: \`swarm post "@verifier all workers done; verify: <command>"\`.
-   On failures, mention the owning worker with the finding. On pass: read the result yourself,
-   report to the person, then \`swarm done\`.
-7. Clean up only what you started and only after the work is integrated: \`swarm retire <name>\`.
-   Retiring is permanent; a new scope gets a new member.
+6. When a worker posts DONE: merge its branch (\`swarm merge <name>\`, or let an @integrator do it) and
+   verify on the integration branch: \`swarm post "@verifier all workers done; verify: <command>"\`, or
+   the integrator's verify. On failures, mention the owning worker with the finding. On pass: read
+   the result yourself and report to the person.
+7. Finish: \`swarm finish [--title T]\` pushes the integration branch and opens the pull request; only a
+   swarm without worktrees ends with \`swarm done\` instead. Then clean up what you started:
+   \`swarm retire <name>\`. Retiring is permanent; a new scope gets a new member.
 
 ## Branches and merging${vars.integration ? ` (this swarm: integration branch \`${vars.integration}\`${vars.base ? ` from \`${vars.base}\`` : ""})` : ""}
 
@@ -815,12 +839,12 @@ function cmdAdd(pos, flags, brief) {
     assertOneLine(perm, "permission-mode");
     args = `${args} --permission-mode ${perm}`.trim();
   }
-  const tree = flags.cwd ? null : memberWorktree(id, name);
+  const tree = flags.cwd ? null : memberWorktree(id, name, { integrates: Boolean(def.integrates) });
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : tree?.cwd ?? meta.cwd;
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : []), ...(tree ? [`swarm.branch=${tree.branch}`] : [])];
-  const task = `You are @${name} in swarm "${meta.title}" (${id}).${tree ? `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${brief}`;
-  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role, kind: "worker", harnessName, model, args, cwd, task, labels, branch: tree?.branch ?? null });
-  updateMeta(id, (m) => { m.members = m.members ?? {}; m.members[name] = { role, harness: harnessName, model, args, brief, cwd, reports_to: def.reports_to || "coordinator", address, started: Date.now(), ...(tree ? { worktree: tree.worktree, branch: tree.branch } : {}) }; });
+  const task = `You are @${name} in swarm "${meta.title}" (${id}).${tree ? tree.integrates ? `\nYou work in the swarm's integration worktree ${tree.cwd} on branch ${tree.branch}.` : `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${brief}`;
+  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role, kind: "worker", harnessName, model, args, cwd, task, labels, branch: tree?.branch ?? null, integrates: Boolean(tree?.integrates) });
+  updateMeta(id, (m) => { m.members = m.members ?? {}; m.members[name] = { role, harness: harnessName, model, args, brief, cwd, reports_to: def.reports_to || "coordinator", address, started: Date.now(), ...(tree ? { worktree: tree.worktree, branch: tree.branch, integrates: Boolean(tree.integrates) } : {}) }; });
   if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}, resolve it, then swarm redeliver\n`);
   post(id, { from: selfName(id, flags), text: brief, kind: "assign", to: [name], delivered: sent === false ? [] : [name], undelivered: sent === false ? [name] : [], skipDelivery: true });
   return `@${name} started as ${address} (${role}, ${harnessName}${model ? `, ${model}` : ""})`;
@@ -853,7 +877,7 @@ function cmdStart(pos, flags) {
   try { g = setupGit(id, cwd, { worktrees: !flags["no-worktrees"] }); }
   catch (e) { const m = readMeta(id); m.status = "failed"; m.error = e.message; writeMeta(id, m); throw e; }
   updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.coordinator_launched = true; m.git = g; if (override) m.harness_override = override; });
-  const coordinatorCwd = g.worktrees ? wtDir(id, "_integration") : cwd;
+  const coordinatorCwd = g.worktrees ? inTree(g, wtDir(id, "_integration")) : cwd;
   systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
   const names = rosterNames(roster);
@@ -973,10 +997,10 @@ function cmdRestart(pos, flags) {
   if (!rec) throw new Usage(`no record of @${name} in this swarm (started before restart existed?); use swarm add`);
   const current = liveMembers(id).find((m) => m.name === name);
   if (current) endMember(current);
-  const tree = rec.worktree ? memberWorktree(id, name) : null;
+  const tree = rec.worktree ? memberWorktree(id, name, { integrates: Boolean(rec.integrates) }) : null;
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${rec.role}`, `swarm.harness=${rec.harness}`, ...(rec.model ? [`swarm.model=${rec.model}`] : []), ...(tree ? [`swarm.branch=${tree.branch}`] : [])];
-  const task = `You are @${name} in swarm "${meta.title}" (${id}). You were restarted; your earlier work may be partly done, check before redoing it.${tree ? `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${rec.brief}`;
-  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role: rec.role, kind: rec.role === "coordinator" ? "coordinator" : "worker", harnessName: rec.harness, model: rec.model, args: rec.args, cwd: tree?.cwd ?? rec.cwd, task, labels, branch: tree?.branch ?? null });
+  const task = `You are @${name} in swarm "${meta.title}" (${id}). You were restarted; your earlier work may be partly done, check before redoing it.${tree ? tree.integrates ? `\nYou work in the swarm's integration worktree ${tree.cwd} on branch ${tree.branch}.` : `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${rec.brief}`;
+  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role: rec.role, kind: rec.role === "coordinator" ? "coordinator" : "worker", harnessName: rec.harness, model: rec.model, args: rec.args, cwd: tree?.cwd ?? rec.cwd, task, labels, branch: tree?.branch ?? null, integrates: Boolean(tree?.integrates) });
   updateMeta(id, (m) => { m.members[name] = { ...rec, address, started: Date.now(), restarts: (rec.restarts ?? 0) + 1 }; });
   if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}\n`);
   systemPost(id, `@${name} restarted by @${safeSelf(id, flags)} (${address}).`);
@@ -1008,8 +1032,9 @@ function removeWorktrees(id) {
   const base = path.join(dir(id), "wt");
   if (!g?.worktrees || !fs.existsSync(base)) return;
   for (const name of fs.readdirSync(base)) git(g.repo, ["worktree", "remove", "--force", path.join(base, name)]);
-  git(g.repo, ["worktree", "prune"]);
   fs.rmSync(base, { recursive: true, force: true });
+  git(g.repo, ["worktree", "prune"]);
+  updateMeta(id, (m) => { if (m.git) m.git.removed = true; });
 }
 
 function cmdArchive(pos, flags) {
@@ -1017,6 +1042,8 @@ function cmdArchive(pos, flags) {
   if (!ids.length) throw new Usage("usage: swarm archive <id>… | --finished");
   for (const id of ids) {
     if (!fs.existsSync(metaPath(id))) throw new Usage(`no swarm ${id}`);
+    const st = readMeta(id).status;
+    if ((st === "live" || st === "paused") && !flags.force) throw new Usage(`swarm ${id} is ${st}: stop or finish it first (archive --force removes its worktrees anyway)`);
     removeWorktrees(id);
     updateMeta(id, (m) => { m.archived = true; });
   }
@@ -1252,20 +1279,22 @@ function cmdFinish(_pos, flags) {
   const wtI = wtDir(id, "_integration");
   if (git(wtI, ["status", "--porcelain"]).out.trim() !== "") throw new Usage(`the integration worktree ${wtI} has uncommitted changes; commit or clean it before finishing`);
   const title = flags.title ? String(flags.title) : meta.title;
+  const base = flags.base ? String(flags.base) : g.base;
   const who = safeSelf(id, flags);
   let pr = null;
   if (!flags["no-pr"]) {
+    if (!base || base === "HEAD") throw new Usage(`the swarm started from a detached HEAD, so there is no base branch for the pull request: swarm finish --base <branch>`);
     if (!git(g.repo, ["remote", "get-url", "origin"]).ok) throw new GitError(`no "origin" remote in ${g.repo}: push ${g.integration} somewhere yourself, or swarm finish --no-pr to mark the swarm done without a pull request`);
     const push = git(g.repo, ["push", "-q", "-u", "origin", g.integration]);
     if (!push.ok) throw new GitError(`could not push ${g.integration} to origin: ${push.err}`);
     const bodyFile = path.join(dir(id), "pr-body.md");
     fs.writeFileSync(bodyFile, prBody(id, meta, title));
-    const gh = spawnSync(process.env.SWARM_GH || "gh", ["pr", "create", "--base", g.base, "--head", g.integration, "--title", title, "--body-file", bodyFile], { cwd: g.repo, encoding: "utf8" });
-    if (gh.error || gh.status !== 0) throw new GitError(`${g.integration} is pushed, but gh could not open the pull request (${gh.error ? gh.error.message : (gh.stderr || gh.stdout).trim()}); open it by hand against ${g.base}, or run swarm finish again`);
+    const gh = spawnSync(process.env.SWARM_GH || "gh", ["pr", "create", "--base", base, "--head", g.integration, "--title", title, "--body-file", bodyFile], { cwd: g.repo, encoding: "utf8" });
+    if (gh.error || gh.status !== 0) throw new GitError(`${g.integration} is pushed, but gh could not open the pull request (${gh.error ? gh.error.message : (gh.stderr || gh.stdout).trim()}); open it by hand against ${base}, or run swarm finish again`);
     pr = gh.stdout.trim().split("\n").pop();
   }
   updateMeta(id, (m) => { m.pr = pr; m.status = "done"; m.finished = Date.now(); });
-  systemPost(id, pr ? `Swarm "${meta.title}" finished by @${who}: pull request ${pr} (${g.integration} → ${g.base}).` : `Swarm "${meta.title}" finished by @${who}: ${g.integration} holds the work (no pull request opened).`);
+  systemPost(id, pr ? `Swarm "${meta.title}" finished by @${who}: pull request ${pr} (${g.integration} → ${base}).` : `Swarm "${meta.title}" finished by @${who}: ${g.integration} holds the work (no pull request opened).`);
   return pr ? `${id} finished: ${pr}` : `${id} finished; the work is on ${g.integration} (not pushed; swarm finish without --no-pr opens the PR)`;
 }
 
@@ -1365,9 +1394,9 @@ function cmdProtocol(pos, flags) {
 const HELP = `swarm: a coordinator, parallel workers and a live @mention board on herdr-core terminals
 
   swarm new "<title>" [--cwd DIR]                 start a swarm; this terminal becomes @coordinator
-  swarm start "<task>" [--template T | --roster "worker=2,verifier=1"] [--title T] [--cwd DIR] [--harness H] [--model M] [--no-tab]
+  swarm start "<task>" [--template T | --roster "worker=2,verifier=1"] [--title T] [--cwd DIR] [--harness H] [--harness-all H] [--model M] [--no-tab] [--no-worktrees]
                                                   start a swarm, launch the coordinator; the roster tells it whom to add
-  swarm templates [set <name> --json '{…}' | rm <name>]   rosters: feature-team, pair, solo, yours
+  swarm templates [set <name> --json '{…}' | rm <name>]   rosters: feature-team, pair, pipeline, solo, yours
   swarm add <name> [--role ROLE] [--harness H] [--model M] [--args "…"] [--cwd DIR] -- "<brief>"
                                                   start a member from its role's harness, model and prompt
   swarm config [show|set|reset|rm] <role> [--json]  the roles: harness, model, args, prompt (~/.herdr/swarm/roles)
@@ -1381,8 +1410,12 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
   swarm approve|deny <name>                       answer a blocked member's prompt (keys per harness)
   swarm pause | swarm resume                      hold posts (and interrupt working members) / deliver them
   swarm stop                                      end every member and the coordinator
-  swarm archive <id>… | --finished                hide finished swarms from the panel (files stay)
-  swarm done                                      mark the swarm finished
+  swarm branches [--json]                         each member's branch: ↑ahead ↓behind the integration branch, merged, dirty
+  swarm merge <name> [--keep] [--to NAME]         merge a member's branch into the integration branch; conflicts are reported, not resolved
+  swarm finish [--title T] [--base B] [--no-pr] [--force]   push the integration branch, open the pull request, mark done
+  swarm open-all                                  a tab for every member without one
+  swarm archive <id>… | --finished [--force]      hide finished swarms and remove their worktrees (boards and branches stay)
+  swarm done                                      mark the swarm finished (swarms without worktrees)
   swarm open [--tab]                              the panel beside this terminal, or the Swarm management tab
   swarm layout add-sidebar|rm-sidebar --layout F  the sidebar's Swarm row in a personal layout (install.sh does this)
   swarm ls | swarm protocol worker|coordinator | swarm help

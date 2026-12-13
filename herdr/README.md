@@ -206,7 +206,7 @@ swarm open-all                    a tab for every member that has none
 
 **The loop.** The coordinator protocol says the swarm is not finished until `swarm finish` has opened the pull request: after every `hc wait` it reads the board, merges what is DONE, verifies on the integration branch, assigns what is left, and waits again, stopping only when a member is blocked on you. Hand it a goal with a verify command and come back to a PR. `finish` refuses while a live worker's branch is unmerged (`--force` leaves them out) and needs an `origin` remote and `gh`; `--no-pr` marks the swarm done leaving the branch. In the console, member cards show the branch state with a **Merge** action; the Members column shows the integration branch, the PR link, **Open all panes** and **Finish → PR**; the New swarm form has a "git worktree per member" checkbox (worktrees are off automatically outside a git repository, or with `swarm start --no-worktrees`).
 
-`swarm archive` removes a finished swarm's worktrees; the branches stay until you delete them.
+`swarm archive` removes a finished swarm's worktrees (it refuses a live swarm unless `--force`); the branches stay until you delete them. An `integrator` runs in the integration worktree itself, not on a branch of its own. A swarm started in a subfolder of a repo keeps that subfolder as every member's cwd inside its worktree. If the swarm started from a detached HEAD, `swarm finish --base <branch>` names the PR's base.
 
 ## Virtual harnesses
 
@@ -310,6 +310,7 @@ Editing a harness marks running agents that use it **outdated** in the Linked to
 
 - **Env keys and herdr-core.** Swarm members start under herdr-core, which has its own environment: a key held in `{ from = "env" }` must be visible to `hc`'s daemon (start Herdr from a shell that exports it), or use `{ from = "keychain" }`, which is read at launch regardless. `exec` refuses before starting an agent when the variable is unset or the keychain item is missing.
 - **Claude Code and other logins.** With `ANTHROPIC_AUTH_TOKEN` set, Claude Code uses it instead of the claude.ai login and says so on start; connectors from your claude.ai organization are off in that pane. `exec` drops an inherited `ANTHROPIC_API_KEY` from that pane so only the harness's key reaches the endpoint. With `api_key = { from = "none" }` nothing is dropped: Claude Code's own login (or an `ANTHROPIC_API_KEY` from your shell) is what the endpoint receives, so use `none` only for gateways you trust with it.
+- **Codex workers and worktrees.** Codex's `workspace-write` sandbox allows writes under the worktree and `~/.herdr`, but a commit inside a worktree writes to the main repository's `.git`, which is outside both. Until that is verified and the writable roots are widened, run Codex members with `--no-worktrees` or add `-c 'sandbox_workspace_write.writable_roots=["<repo>/.git"]'` to their role args.
 - **Unattended git.** Workers commit in their worktrees with `git add -A && git commit`; with Claude Code that is a shell permission prompt unless the role has auto-approve shell on (Config → role → auto-approve shell), or its args allow `Bash(git:*)`.
 - **Deleting a harness** is refused while a role, a template or a live swarm points at it (`relink` switches them). Running agent panes are listed but do not block: they keep their environment until restarted.
 
