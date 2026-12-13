@@ -249,4 +249,258 @@ function commandPreview(h, callerFlags = []) {
 /** base_url + an API path without doubled slashes. */
 const endpointUrl = (base, p) => `${String(base).replace(/\/+$/, "")}/${String(p).replace(/^\/+/, "")}`;
 
-module.exports = { parseToml, serializeToml, TomlError, validHarnessName, RESERVED_NAMES, BUILTIN_NAMES, BASES, normalizeHarness, harnessErrors, ADAPTERS, adapterOwnedVars, launchPlan, commandPreview, shellQuote, endpointUrl, keyVarFor };
+const PURE_EXPORTS = { parseToml, serializeToml, TomlError, validHarnessName, RESERVED_NAMES, BUILTIN_NAMES, BASES, normalizeHarness, harnessErrors, ADAPTERS, adapterOwnedVars, launchPlan, commandPreview, shellQuote, endpointUrl, keyVarFor };
+
+// ---------------------------------------------------------------- I/O
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+class Usage extends Error { constructor(msg) { super(msg); this.exit = 2; } }
+class Failure extends Error { constructor(msg) { super(msg); this.exit = 1; } }
+
+const harnessesHome = () => process.env.HERDR_HARNESSES_HOME || path.join(os.homedir(), ".herdr", "harnesses");
+const harnessFile = (name) => path.join(harnessesHome(), `${name}.toml`);
+const appHome = () => process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app");
+const swarmConfigHome = () => process.env.SWARM_CONFIG_HOME || path.join(os.homedir(), ".herdr", "swarm");
+const swarmHome = () => process.env.SWARM_HOME || path.join(os.homedir(), ".herdr", "swarms");
+const now = () => new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+/** Reads and normalizes one harness file; Usage names the file and the TOML line when it is broken. */
+function readHarnessFile(name) {
+  const f = harnessFile(name);
+  if (!fs.existsSync(f)) throw new Usage(`no harness "${name}" (${f})`);
+  let raw;
+  try { raw = parseToml(fs.readFileSync(f, "utf8")); } catch (e) { const err = new Usage(`${f}: ${e.message}`); err.line = e.line ?? null; throw err; }
+  const h = normalizeHarness(raw);
+  if (!h.name) h.name = name;
+  return h;
+}
+
+/** A usable harness, or Usage listing what is wrong with it. */
+function loadHarness(name) {
+  const h = readHarnessFile(name);
+  if (h.name !== name) throw new Usage(`${harnessFile(name)}: name = "${h.name}" does not match the file name`);
+  const errs = harnessErrors(h);
+  if (errs.length) throw new Usage(`harness "${name}" is not usable:\n  ${errs.join("\n  ")}`);
+  return h;
+}
+
+/** Every file in the folder: usable harnesses, and the broken ones with their error. */
+function loadAll() {
+  const out = [];
+  if (!fs.existsSync(harnessesHome())) return out;
+  for (const f of fs.readdirSync(harnessesHome()).filter((f) => f.endsWith(".toml")).sort()) {
+    const name = f.slice(0, -5);
+    try { out.push({ harness: loadHarness(name), name, error: null, line: null }); }
+    catch (e) { out.push({ harness: null, name, error: e.message, line: e.line ?? null }); }
+  }
+  return out;
+}
+
+function saveHarness(h) {
+  h.meta = { ...h.meta, created: h.meta.created ?? now(), updated: now() };
+  fs.mkdirSync(harnessesHome(), { recursive: true });
+  const f = harnessFile(h.name);
+  const tmp = `${f}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, serializeToml(h));
+  fs.renameSync(tmp, f);
+  return h;
+}
+
+/** Herdr's programs.json: only the programs.<name> key is touched; invalid JSON is left alone. */
+function updatePrograms(fn) {
+  const f = path.join(appHome(), "programs.json");
+  let data = { programs: {} };
+  if (fs.existsSync(f)) {
+    try { data = JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) { process.stderr.write(`herdr-harness: ${f} is not valid JSON (${e.message}); not updating Herdr's agent menu\n`); return; }
+  }
+  if (!data || typeof data !== "object") data = { programs: {} };
+  data.programs = data.programs && typeof data.programs === "object" ? data.programs : {};
+  fn(data.programs);
+  fs.mkdirSync(appHome(), { recursive: true });
+  fs.writeFileSync(f, JSON.stringify(data, null, 2) + "\n");
+}
+const writeProgramsEntry = (name, base) => updatePrograms((p) => { p[name] = { name, icon: `icons/${ADAPTERS[base]?.icon ?? base}.svg`, run: ["herdr-harness", "exec", name] }; });
+const removeProgramsEntry = (name) => updatePrograms((p) => { delete p[name]; });
+
+function which(bin) {
+  if (process.env.HARNESS_WHICH != null) return process.env.HARNESS_WHICH.split(":").includes(bin);
+  const r = spawnSync(process.platform === "win32" ? "where" : "which", [bin], { encoding: "utf8" });
+  return r.status === 0;
+}
+const builtinRows = () => BUILTIN_NAMES.map((name) => ({ name, builtin: true, installed: which(name) }));
+
+const hostOf = (url) => { try { return new URL(url).host; } catch { return String(url).replace(/^https?:\/\//, "").split("/")[0]; } };
+
+/** Runs hc (herdr-core) with --json; { ok, data, err }. Never throws. */
+function hc(args) {
+  const argv = [args[0], "--json", ...args.slice(1)];
+  const r = spawnSync(process.env.HARNESS_HC || "hc", argv, { encoding: "utf8" });
+  if (r.error) return { ok: false, data: null, err: r.error.message };
+  let data = null;
+  try { data = JSON.parse(r.stdout); } catch { data = null; }
+  return { ok: r.status === 0, data, err: r.stderr, out: r.stdout };
+}
+
+// ---------------------------------------------------------------- commands
+
+function parseJsonFlag(flags, what) {
+  if (typeof flags.json !== "string") throw new Usage(`${what} needs --json '{...}'`);
+  try { const v = JSON.parse(flags.json); if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not an object"); return v; }
+  catch (e) { throw new Usage(`--json is not a JSON object: ${e.message}`); }
+}
+
+function virtualRow(entry) {
+  const h = entry.harness;
+  if (!h) return { name: entry.name, builtin: false, error: entry.error, line: entry.line };
+  return { ...h, builtin: false, host: hostOf(h.endpoint.base_url), main_model: h.models.main, tested: h.meta.tested ?? null, test_ok: h.meta.test_ok ?? null, error: null, line: null };
+}
+
+function cmdList(_pos, flags) {
+  const rows = [...builtinRows(), ...loadAll().map(virtualRow)];
+  if (flags.json) return JSON.stringify(rows);
+  const lines = rows.map((r) => {
+    if (r.builtin) return `${r.name.padEnd(14)} built-in   ${r.installed ? "installed" : "not found"}`;
+    if (r.error) return `${r.name.padEnd(14)} ERROR      ${r.error}`;
+    return `${r.name.padEnd(14)} ${r.base} → ${r.host}  ${r.main_model}${r.tested ? (r.test_ok ? "  tested ok" : "  test failing") : "  never tested"}`;
+  });
+  return lines.join("\n") + `\n\nFiles: ${harnessesHome()}/<name>.toml`;
+}
+
+function cmdShow(pos, flags) {
+  const name = pos[0];
+  if (!name) throw new Usage("usage: herdr-harness show <name> [--command|--json]");
+  const h = loadHarness(name);
+  if (flags.command) return commandPreview(h, flags.rest ?? []);
+  if (flags.json) return JSON.stringify({ ...h, command: commandPreview(h, flags.rest ?? []) });
+  return [`${h.name}  (${h.base} → ${hostOf(h.endpoint.base_url)})`, `  file:    ${harnessFile(name)}`, `  key:     ${h.endpoint.api_key.from}${h.endpoint.api_key.name ? ` $${h.endpoint.api_key.name}` : h.endpoint.api_key.item ? ` keychain ${h.endpoint.api_key.item}` : ""}`, `  models:  ${h.models.main}${h.models.fast ? ` / ${h.models.fast}` : ""}`, `  tested:  ${h.meta.tested ? `${h.meta.tested} ${h.meta.test_ok ? "ok" : "FAILED"}` : "never"}`, `  command: ${commandPreview(h, flags.rest ?? [])}`].join("\n");
+}
+
+function draftFrom(flags) {
+  const h = normalizeHarness(parseJsonFlag(flags, "preview"));
+  const errs = harnessErrors(h);
+  if (errs.length) throw new Usage(`draft is not usable:\n  ${errs.join("\n  ")}`);
+  return h;
+}
+const cmdPreview = (_pos, flags) => commandPreview(draftFrom(flags), flags.rest ?? []);
+
+function cmdSet(pos, flags) {
+  const name = pos[0];
+  if (!name) throw new Usage("usage: herdr-harness set <name> --json '{\"base\":\"claude\",\"endpoint\":{...},\"models\":{...},\"env\":{...}}'");
+  const patch = parseJsonFlag(flags, "set");
+  if (patch.name != null && patch.name !== name) throw new Usage(`--json names "${patch.name}" but the argument is "${name}"`);
+  let base = null;
+  if (fs.existsSync(harnessFile(name))) { try { base = readHarnessFile(name); } catch { base = null; } }
+  const merged = normalizeHarness({
+    ...(base ?? {}), ...patch, name,
+    endpoint: { ...(base?.endpoint ?? {}), ...(patch.endpoint ?? {}) },
+    models: { ...(base?.models ?? {}), ...(patch.models ?? {}) },
+    env: patch.env ?? base?.env ?? {},
+    meta: { ...(base?.meta ?? {}), ...(patch.meta ?? {}) },
+  });
+  const errs = harnessErrors(merged);
+  if (errs.length) throw new Usage(`cannot save "${name}":\n  ${errs.join("\n  ")}`);
+  saveHarness(merged);
+  writeProgramsEntry(name, merged.base);
+  return `${base ? "updated" : "created"} ${harnessFile(name)}`;
+}
+
+function cmdDuplicate(pos) {
+  const [from, to] = pos;
+  if (!from || !to) throw new Usage("usage: herdr-harness duplicate <name> <new-name>");
+  const h = loadHarness(from);
+  if (!validHarnessName(to)) throw new Usage(`"${to}" is not a valid harness name (a-z, 0-9, -, max 32, not a built-in)`);
+  if (fs.existsSync(harnessFile(to))) throw new Usage(`harness "${to}" already exists`);
+  const copy = { ...h, name: to, meta: {} };
+  saveHarness(copy);
+  writeProgramsEntry(to, copy.base);
+  return `created ${harnessFile(to)} from ${from}`;
+}
+
+function cmdRm(pos, flags) {
+  const name = pos[0];
+  if (!name) throw new Usage("usage: herdr-harness rm <name> [--force]");
+  if (!fs.existsSync(harnessFile(name))) throw new Usage(`no harness "${name}"`);
+  if (!flags.force) {
+    const links = findLinks(name);
+    const lines = linkLines(links);
+    if (lines.length) throw new Usage(`"${name}" is linked by:\n  ${lines.join("\n  ")}\nSwitch them with herdr-harness relink ${name} <other>, or pass --force.`);
+  }
+  fs.unlinkSync(harnessFile(name));
+  removeProgramsEntry(name);
+  return `removed ${harnessFile(name)}`;
+}
+
+// ---------------------------------------------------------------- links (filled in by the links task)
+
+function findLinks(_name) { return { roles: [], templates: [], swarms: [], terminals: [] }; }
+function linkLines(links) {
+  return [
+    ...links.roles.map((r) => `role ${r.role} (${r.file})`),
+    ...links.templates.map((t) => `template ${t.template} (${t.file})`),
+    ...links.swarms.map((s) => `swarm ${s.id} "${s.title}" ${s.kind === "override" ? "(all members)" : `member @${s.member}`}`),
+    ...links.terminals.map((t) => `terminal ${t.address}${t.name ? ` ${t.name}` : ""}${t.outdated ? " (outdated)" : ""}`),
+  ];
+}
+
+// ---------------------------------------------------------------- argv and main
+
+const VALUE_FLAGS = new Set(["to", "as"]);
+/** --flag value for VALUE_FLAGS; --json takes a value only when the next argument is JSON; everything after -- is `rest`. */
+function parseArgv(argv) {
+  const pos = [], flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") { flags.rest = argv.slice(i + 1); break; }
+    if (a.startsWith("--")) {
+      const [k, inline] = a.slice(2).split(/=(.*)/s);
+      if (inline != null) flags[k] = inline;
+      else if (VALUE_FLAGS.has(k) || (k === "json" && /^\s*[{[]/.test(argv[i + 1] ?? ""))) flags[k] = argv[++i];
+      else flags[k] = true;
+    } else pos.push(a);
+  }
+  return { pos, flags };
+}
+
+const HELP = `herdr-harness — virtual harnesses: a base harness (claude, codex) on a custom endpoint and models.
+
+  list [--json]                      built-in and virtual harnesses with status
+  show <name> [--command|--json]     a harness, or its launch command (secrets as $NAME)
+  preview --json '<draft>' [-- f]    the launch command of an unsaved draft
+  set <name> --json '{...}'          create or update (fields merge over the saved file)
+  duplicate <name> <new>             copy under a new name
+  rename <old> <new>                 rename and rewrite every link to it
+  relink <from> <to>                 point every link at another harness
+  rm <name> [--force]                delete; refused while linked unless --force
+  links <name> [--json]              roles, templates, swarms and terminals using it
+  exec <name> [-- flags]             resolve the key, export the env, run the base binary
+  test <name|--json draft> [--json]  one minimal request to the main model
+  models <name|--json draft> [--json]  the endpoint's model list
+
+Files: ${harnessesHome()}/<name>.toml (HERDR_HARNESSES_HOME overrides). Keys are never stored:
+api_key = { from = "env", name = "VAR" } | { from = "keychain", item = "service" } | { from = "none" }.`;
+
+const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, help: () => HELP };
+
+function main(argv = process.argv.slice(2)) {
+  const { pos, flags } = parseArgv(argv);
+  const cmd = pos.shift() ?? "help";
+  const fn = COMMANDS[cmd];
+  try {
+    if (!fn) throw new Usage(`unknown command "${cmd}"; run herdr-harness help`);
+    const out = fn(pos, flags);
+    if (out && typeof out.then === "function") return out.then((text) => { if (text != null) process.stdout.write(String(text) + "\n"); return 0; }, (e) => fail(e));
+    if (out != null) process.stdout.write(String(out) + "\n");
+    return 0;
+  } catch (e) { return fail(e); }
+}
+function fail(e) {
+  process.stderr.write(`herdr-harness: ${e.message}\n`);
+  return e.exit ?? 1;
+}
+
+module.exports = { ...PURE_EXPORTS, parseArgv, main, Usage, Failure, hostOf, linkLines };
+if (require.main === module) Promise.resolve(main()).then((code) => { process.exitCode = code; });
