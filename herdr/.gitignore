@@ -1,0 +1,6 @@
+node_modules/
+.superpowers/
+*.error
+jsconfig.json
+*.d.ts
+.DS_Store
