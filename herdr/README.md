@@ -276,7 +276,8 @@ Editing a harness marks running agents that use it **outdated** in the Linked to
   coordinator splits work by file.
 
 - **Env keys and herdr-core.** Swarm members start under herdr-core, which has its own environment: a key held in `{ from = "env" }` must be visible to `hc`'s daemon (start Herdr from a shell that exports it), or use `{ from = "keychain" }`, which is read at launch regardless. `exec` refuses before starting an agent when the variable is unset or the keychain item is missing.
-- **Claude Code and other logins.** With `ANTHROPIC_AUTH_TOKEN` set, Claude Code uses it instead of the claude.ai login and says so on start; connectors from your claude.ai organization are off in that pane.
+- **Claude Code and other logins.** With `ANTHROPIC_AUTH_TOKEN` set, Claude Code uses it instead of the claude.ai login and says so on start; connectors from your claude.ai organization are off in that pane. `exec` drops an inherited `ANTHROPIC_API_KEY` from that pane so only the harness's key reaches the endpoint. With `api_key = { from = "none" }` nothing is dropped: Claude Code's own login (or an `ANTHROPIC_API_KEY` from your shell) is what the endpoint receives, so use `none` only for gateways you trust with it.
+- **Deleting a harness** is refused while a role, a template or a live swarm points at it (`relink` switches them). Running agent panes are listed but do not block: they keep their environment until restarted.
 
 ## Developing
 

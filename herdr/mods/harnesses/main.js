@@ -241,7 +241,7 @@ export default class Harnesses extends View {
             this.blocked = { lines, options: ["claude", ...this.rows.virtual.filter((v) => v.name !== name && !v.error).map((v) => v.name)] };
           } else notify({ title: "Harness not deleted", body: r.stderr.replace(/^herdr-harness: /, "").trim(), level: "error" });
         } else {
-          notify({ title: "Harness deleted", body: name, level: "success" });
+          notify({ title: "Harness deleted", body: r.stdout.trim() || name, level: "success" });
           this.selected = null; this.releaseDraft();
           await this.afterWrite(cx);
         }
@@ -350,7 +350,7 @@ export default class Harnesses extends View {
       .child(this.field(t, "API key", v_flex().gap(6)
         .child(h_flex().gap(4).children(KEY_SOURCES.map(([k, label]) => this.chip(t, `key-${k}`, label, d.keyFrom === k, setKey(k)))))
         .when(d.keyFrom === "env", (el) => el.child(this.textInput(t, d.keyName)))
-        .when(d.keyFrom === "keychain", (el) => el.child(this.textInput(t, d.keyItem))), d.keyFrom === "keychain" ? `${vars.api_key} · read at launch with security find-generic-password` : vars.api_key))
+        .when(d.keyFrom === "keychain", (el) => el.child(this.textInput(t, d.keyItem))), d.keyFrom === "keychain" ? `${vars.api_key} · read at launch with security find-generic-password` : d.keyFrom === "none" && d.base === "claude" ? "no key of its own: Claude Code's own login (or an inherited ANTHROPIC_API_KEY) is sent to this endpoint" : vars.api_key))
       .child(this.field(t, "Main model", v_flex().gap(2).child(h_flex().gap(8).items_center().child(this.textInput(t, d.main).flex_1())
         .child(this.button(t, "fetch", this.models.busy ? "fetching…" : this.models.list.length ? `↻ fetch · ${this.models.list.length} found` : "↻ fetch models", "plain", (_e, cx) => this.fetchModels(cx), true)))
         .when(Boolean(this.models.error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(this.models.error)))

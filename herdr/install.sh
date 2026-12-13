@@ -62,8 +62,10 @@ if [ "$with_keys" -eq 1 ]; then
   # One global key for the Harnesses tab, only when it is free; editing keys.json makes the file yours (Herdr stops updating its defaults).
   node - "$herdr_home/keys.json" <<'JS' || true
 const fs = require("fs"); const f = process.argv[2];
-let keys = {}; try { keys = JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) { if (fs.existsSync(f)) { console.error("install.sh: keys.json is not valid JSON; not adding a key"); process.exit(0); } }
 const key = process.platform === "darwin" ? "cmd-shift-h" : "ctrl-shift-h";
+// No keys.json yet means Herdr has not written its defaults: a sparse file here would become the person's whole key map.
+if (!fs.existsSync(f)) { console.log(`install.sh: no keys.json yet (open Herdr once); to bind the Harnesses tab add to its "global" section: "${key}": {"command":"tab.new","args":{"name":"Harnesses","mod":"harnesses"}}`); process.exit(0); }
+let keys; try { keys = JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) { console.error("install.sh: keys.json is not valid JSON; not adding a key"); process.exit(0); }
 keys.global = keys.global ?? {};
 const have = keys.global[key];
 const mine = (v) => v && typeof v === "object" && v.args?.mod === "harnesses";

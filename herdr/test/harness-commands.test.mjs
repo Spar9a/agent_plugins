@@ -200,9 +200,7 @@ test("relink rewrites every link; rm then succeeds", () => {
   assert.deepEqual([l.roles, l.templates, l.swarms], [[], [], []]);
   assert.equal(run(["relink", "claude-qwen", "nope"]).status, 2);
   assert.equal(run(["relink", "claude-qwen", "claude"]).status, 0, "relinking to a built-in is allowed");
-  assert.equal(run(["rm", "claude-qwen"]).status, 2, "terminals still use it");
-  setState({ terminals: [] });
-  ok(["rm", "claude-qwen"]);
+  assert.match(ok(["rm", "claude-qwen"]), /running agents keep/, "terminals do not block once file links are switched");
 });
 
 test("rename moves the file, rewrites links and the programs entry", () => {
@@ -302,6 +300,9 @@ before(async () => {
 });
 after(() => { gateway?.kill(); try { fs.unlinkSync(gwLog); } catch { /* gone */ } });
 const gwSeen = () => fs.readFileSync(gwLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+import net from "node:net";
+/** A closed port (not a browser-blocked one like 9): bound then released. */
+const closedPort = () => new Promise((resolve) => { const srv = net.createServer(); srv.listen(0, "127.0.0.1", () => { const p = srv.address().port; srv.close(() => resolve(p)); }); });
 const gw = (extra = {}) => ({ ...EXAMPLE, endpoint: { base_url: `http://127.0.0.1:${port}/`, api_key: { from: "env", name: "LITELLM_KEY" } }, ...extra });
 
 test("models lists the endpoint's ids (trailing slash in base_url is fine)", () => {
@@ -341,12 +342,12 @@ test("test connection: wrong key fails with the gateway's message and marks the 
   assert.equal(json(["show", "claude-qwen", "--json"]).meta.test_ok, false);
 });
 
-test("test connection: codex base posts to chat/completions; unreachable and non-JSON bodies are reported", () => {
+test("test connection: codex base posts to chat/completions; unreachable and non-JSON bodies are reported", async () => {
   set(gw({ base: "codex", env: {} }));
   const t = json(["test", "claude-qwen", "--json"], { LITELLM_KEY: "sekrit" });
   assert.equal(t.ok, true); assert.equal(gwSeen().filter((r) => r.path === "/v1/chat/completions").length >= 1, true);
-  const dead = run(["test", "--json", JSON.stringify(gw({ endpoint: { base_url: "http://127.0.0.1:9", api_key: { from: "none" } } }))]);
-  assert.equal(dead.status, 1); const d = JSON.parse(dead.stdout); assert.equal(d.ok, false); assert.match(d.error, /ECONNREFUSED|connect|fetch failed/);
+  const dead = run(["test", "--json", JSON.stringify(gw({ endpoint: { base_url: `http://127.0.0.1:${await closedPort()}`, api_key: { from: "none" } } }))]);
+  assert.equal(dead.status, 1); const d = JSON.parse(dead.stdout); assert.equal(d.ok, false); assert.match(d.error, /ECONNREFUSED/);
   const html = run(["test", "--json", JSON.stringify(gw({ endpoint: { base_url: `http://127.0.0.1:${port}/html`, api_key: { from: "none" } } }))]);
   assert.equal(html.status, 1); const hb = JSON.parse(html.stdout); assert.equal(hb.status, 502); assert.match(hb.error, /502/); assert.match(hb.error, /Bad gateway from nginx/); assert.ok(hb.error.length < 360, "body is cut to 300 chars");
 });
@@ -357,4 +358,53 @@ test("test connection: a draft is tested without saving; an unset key refuses", 
   assert.equal(t.ok, true); assert.ok(!fs.existsSync(file("claude-qwen")));
   const r = run(["test", "--json", JSON.stringify(draft)], { LITELLM_KEY: "" });
   assert.equal(r.status, 1); assert.match(r.stderr + r.stdout, /LITELLM_KEY is not set/);
+});
+
+// ---------------------------------------------------------------- review fixes
+
+test("rm: labelled terminals are listed but do not block once file links are switched", () => {
+  set(); set({ ...EXAMPLE, name: "claude-kimi" }); linkFixtures("x");
+  assert.equal(run(["rm", "claude-qwen"]).status, 2);
+  ok(["relink", "claude-qwen", "claude-kimi"]);
+  const out = ok(["rm", "claude-qwen"]);
+  assert.match(out, /removed/); assert.match(out, /2 running agents? keep/);
+  assert.ok(!fs.existsSync(file("claude-qwen")));
+});
+
+test("test: a refused connection is not reported as a timeout", async () => {
+  const dead = run(["test", "--json", JSON.stringify(gw({ endpoint: { base_url: `http://127.0.0.1:${await closedPort()}`, api_key: { from: "none" } } }))]);
+  const d = JSON.parse(dead.stdout);
+  assert.equal(d.ok, false); assert.match(d.error, /ECONNREFUSED/); assert.doesNotMatch(d.error, /timed out/);
+});
+
+test("set refuses unknown api_key fields and keys it could not read back", () => {
+  let r = run(["set", "leak", "--json", JSON.stringify({ ...EXAMPLE, name: "leak", endpoint: { base_url: "http://x", api_key: { from: "env", name: "K", value: "sekrit-value" } } })]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /api_key.*value/); assert.ok(!r.stderr.includes("sekrit-value"));
+  assert.ok(!fs.existsSync(file("leak")));
+  r = run(["set", "leak", "--json", JSON.stringify({ ...EXAMPLE, name: "leak", meta: { "bad key": 1 } })]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /meta.*bad key/);
+  r = run(["set", "leak", "--json", JSON.stringify({ ...EXAMPLE, name: "leak", env: { ANTHROPIC_API_KEY: "sk-x" } })]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /ANTHROPIC_API_KEY/); assert.ok(!r.stderr.includes("sk-x"));
+});
+
+test("relink keeps $ patterns in role files intact and sees CRLF role files", () => {
+  set(); set({ ...EXAMPLE, name: "claude-kimi" });
+  fs.mkdirSync(path.join(cfg, "roles"), { recursive: true });
+  fs.writeFileSync(path.join(cfg, "roles", "worker.md"), "---\nharness: claude-qwen\ndescription: cost $& and $$ here\n---\nBody $' stays.\n");
+  fs.writeFileSync(path.join(cfg, "roles", "crlf.md"), "---\r\nharness: claude-qwen\r\n---\r\nWindows.\r\n");
+  assert.deepEqual(json(["links", "claude-qwen", "--json"]).roles.map((r) => r.role), ["crlf", "worker"]);
+  ok(["relink", "claude-qwen", "claude-kimi"]);
+  assert.equal(fs.readFileSync(path.join(cfg, "roles", "worker.md"), "utf8"), "---\nharness: claude-kimi\ndescription: cost $& and $$ here\n---\nBody $' stays.\n");
+  assert.equal(fs.readFileSync(path.join(cfg, "roles", "crlf.md"), "utf8"), "---\r\nharness: claude-kimi\r\n---\r\nWindows.\r\n");
+});
+
+test("exec drops an inherited ANTHROPIC_API_KEY when the harness brings its own key", () => {
+  set();
+  const r = run(["exec", "claude-qwen"], execEnv({ LITELLM_KEY: "sekrit", ANTHROPIC_API_KEY: "sk-real" }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /ANTHROPIC_API_KEY=/);
+  assert.match(r.stdout, /^ANTHROPIC_AUTH_TOKEN=sekrit$/m);
+  set({ ...EXAMPLE, endpoint: { base_url: "http://localhost:4000", api_key: { from: "none" } } });
+  const r2 = run(["exec", "claude-qwen"], execEnv({ ANTHROPIC_API_KEY: "sk-real" }));
+  assert.match(r2.stdout, /^ANTHROPIC_API_KEY=sk-real$/m, "with no key source the inherited login is what the user asked for");
 });

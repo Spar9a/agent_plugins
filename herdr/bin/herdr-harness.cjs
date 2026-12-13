@@ -28,13 +28,14 @@ function parseToml(text) {
       const name = head[1].trim();
       if (!BARE_KEY.test(name)) throw new TomlError(`bad table name [${name}]`, line);
       if (out[name] != null && typeof out[name] !== "object") throw new TomlError(`${name} is already a value`, line);
+      if (name === "__proto__") throw new TomlError("bad table name [__proto__]", line);
       table = out[name] = out[name] ?? {};
       continue;
     }
     const eq = raw.indexOf("=");
     if (eq < 0) throw new TomlError(`expected key = value`, line);
     const key = raw.slice(0, eq).trim();
-    if (!BARE_KEY.test(key)) throw new TomlError(`bad key "${key}"`, line);
+    if (!BARE_KEY.test(key) || key === "__proto__") throw new TomlError(`bad key "${key}"`, line);
     const { value, rest } = parseValue(raw.slice(eq + 1).trim(), line);
     if (rest.trim()) throw new TomlError(`unexpected text after value: ${rest.trim()}`, line);
     if (key in table) throw new TomlError(`duplicate key ${key}`, line);
@@ -78,7 +79,7 @@ function parseValue(s, line) {
       const eq = rest.indexOf("=");
       if (eq < 0) throw new TomlError("expected key = value in inline table", line);
       const key = rest.slice(0, eq).trim();
-      if (!BARE_KEY.test(key)) throw new TomlError(`bad key "${key}" in inline table`, line);
+      if (!BARE_KEY.test(key) || key === "__proto__") throw new TomlError(`bad key "${key}" in inline table`, line);
       const r = parseValue(rest.slice(eq + 1).trim(), line);
       obj[key] = r.value;
       rest = r.rest.trim();
@@ -94,9 +95,10 @@ function parseValue(s, line) {
 }
 
 const tomlString = (v) => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}"`;
+const checkKey = (k) => { if (!BARE_KEY.test(k)) throw new Error(`cannot write key "${k}" (TOML bare keys are [A-Za-z0-9_-])`); return k; };
 function tomlValue(v) {
   if (typeof v === "boolean" || (typeof v === "number" && Number.isInteger(v))) return String(v);
-  if (v && typeof v === "object") return `{ ${Object.entries(v).map(([k, x]) => `${k} = ${tomlValue(x)}`).join(", ")} }`;
+  if (v && typeof v === "object") return `{ ${Object.entries(v).map(([k, x]) => `${checkKey(k)} = ${tomlValue(x)}`).join(", ")} }`;
   return tomlString(v ?? "");
 }
 
@@ -105,11 +107,11 @@ const TABLE_ORDER = ["endpoint", "models", "env", "meta"];
 /** Writes a harness: top-level scalars first, then the tables in the task's order. */
 function serializeToml(obj) {
   const lines = [];
-  for (const [k, v] of Object.entries(obj)) if (!(v && typeof v === "object")) lines.push(`${k} = ${tomlValue(v)}`);
+  for (const [k, v] of Object.entries(obj)) if (!(v && typeof v === "object")) lines.push(`${checkKey(k)} = ${tomlValue(v)}`);
   const tables = [...TABLE_ORDER.filter((t) => obj[t] && typeof obj[t] === "object"), ...Object.keys(obj).filter((k) => obj[k] && typeof obj[k] === "object" && !TABLE_ORDER.includes(k))];
   for (const t of tables) {
     lines.push("", `[${t}]`);
-    for (const [k, v] of Object.entries(obj[t])) lines.push(`${k} = ${tomlValue(v)}`);
+    for (const [k, v] of Object.entries(obj[t])) lines.push(`${checkKey(k)} = ${tomlValue(v)}`);
   }
   return lines.join("\n") + "\n";
 }
@@ -121,6 +123,8 @@ const RESERVED_NAMES = new Set([...BUILTIN_NAMES, "default", "none"]);
 const BASES = ["claude", "codex", "opencode", "pi"];
 const KEY_SOURCES = ["env", "keychain", "none"];
 const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+/** Variables agents read secrets from: never written to a harness file. */
+const KEY_VARS = new Set(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "LITELLM_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AZURE_OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]);
 const ONE_LINE = (v) => typeof v === "string" && !/[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(v);
 
 const validHarnessName = (s) => typeof s === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(s) && !RESERVED_NAMES.has(s);
@@ -152,6 +156,9 @@ function harnessErrors(h) {
   const url = h.endpoint?.base_url ?? "";
   if (!/^https?:\/\/\S+$/.test(url)) errs.push(`endpoint.base_url must start with http:// or https:// (got "${url}")`);
   const key = h.endpoint?.api_key ?? {};
+  const allowedKeyFields = key.from === "env" ? ["from", "name"] : key.from === "keychain" ? ["from", "item"] : ["from"];
+  for (const k of Object.keys(key)) if (!allowedKeyFields.includes(k)) errs.push(`endpoint.api_key: unexpected field "${k}" (only ${allowedKeyFields.join(" and ")}; a key value is never stored)`);
+  for (const k of Object.keys(h.meta ?? {})) if (!BARE_KEY.test(k)) errs.push(`meta: "${k}" is not a valid key`);
   if (!KEY_SOURCES.includes(key.from)) errs.push(`endpoint.api_key.from must be env, keychain or none (got "${key.from}")`);
   else if (key.from === "env" && !ENV_NAME.test(key.name ?? "")) errs.push(`endpoint.api_key.name must be an environment variable name like LITELLM_KEY`);
   else if (key.from === "keychain" && !(typeof key.item === "string" && key.item.trim() && ONE_LINE(key.item))) errs.push(`endpoint.api_key.item must name the keychain item`);
@@ -161,6 +168,7 @@ function harnessErrors(h) {
   for (const [k, v] of Object.entries(h.env ?? {})) {
     if (!ENV_NAME.test(k)) errs.push(`env: "${k}" is not a variable name ([A-Z_][A-Z0-9_]*)`);
     else if (owned.has(k)) errs.push(`env: ${k} is set by the ${h.base} adapter; use the endpoint and models fields`);
+    else if (KEY_VARS.has(k)) errs.push(`env: ${k} would store a key value in the file; use endpoint.api_key = { from = "env" | "keychain" } instead`);
     if (!ONE_LINE(String(v))) errs.push(`env: ${k} must be a single line`);
   }
   return errs;
@@ -424,19 +432,22 @@ function cmdRm(pos, flags) {
   const name = pos[0];
   if (!name) throw new Usage("usage: herdr-harness rm <name> [--force]");
   if (!fs.existsSync(harnessFile(name))) throw new Usage(`no harness "${name}"`);
+  let running = 0;
   if (!flags.force) {
+    // Roles, templates and swarms point at the file and must be switched first; a running agent already has its environment.
     const links = findLinks(name);
-    const lines = linkLines(links);
-    if (lines.length) throw new Usage(`"${name}" is linked by:\n  ${lines.join("\n  ")}\nSwitch them with herdr-harness relink ${name} <other>, or pass --force.`);
+    const blocking = linkLines({ ...links, terminals: [] });
+    if (blocking.length) throw new Usage(`"${name}" is linked by:\n  ${blocking.join("\n  ")}\nSwitch them with herdr-harness relink ${name} <other>, or pass --force.`);
+    running = links.terminals.length;
   }
   fs.unlinkSync(harnessFile(name));
   removeProgramsEntry(name);
-  return `removed ${harnessFile(name)}`;
+  return `removed ${harnessFile(name)}${running ? `; ${running} running agent${running === 1 ? " keeps" : "s keep"} the old settings until restarted` : ""}`;
 }
 
 // ---------------------------------------------------------------- links
 
-const FRONT = /^---\n([\s\S]*?)\n---\n?/;
+const FRONT = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 const LIVE_SWARM = new Set(["live", "paused"]);
 
 /** Role files whose front matter names a harness: [{role, file, harness}]. */
@@ -447,7 +458,7 @@ function roleLinks() {
   for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort()) {
     const text = fs.readFileSync(path.join(dir, f), "utf8");
     const m = text.match(FRONT);
-    const line = m ? m[1].split("\n").find((l) => /^harness:/.test(l)) : null;
+    const line = m ? m[1].split(/\r?\n/).find((l) => /^harness:/.test(l)) : null;
     if (line) out.push({ role: f.slice(0, -3), file: path.join(dir, f), harness: line.replace(/^harness:\s*/, "").trim() });
   }
   return out;
@@ -510,7 +521,8 @@ function rewriteLinks(from, to) {
   let n = 0;
   for (const r of roleLinks().filter((r) => r.harness === from)) {
     const text = fs.readFileSync(r.file, "utf8");
-    fs.writeFileSync(r.file, text.replace(FRONT, (all, body) => all.replace(body, body.split("\n").map((l) => (/^harness:/.test(l) ? `harness: ${to}` : l)).join("\n"))));
+    const next = text.replace(FRONT, (all, body) => all.replace(body, () => body.split("\n").map((l) => (/^harness:/.test(l) ? `harness: ${to}${l.endsWith("\r") ? "\r" : ""}` : l)).join("\n")));
+    fs.writeFileSync(r.file, next);
     n++;
   }
   for (const t of templateLinks().filter((t) => t.harness === from)) {
@@ -616,6 +628,8 @@ function cmdExec(pos, flags) {
   const bin = findOnPath(plan.binary);
   if (!bin) throw new Failure(`base harness ${plan.binary} is not installed (not on PATH); harness "${name}" cannot start`);
   const env = { ...process.env };
+  // The harness's key is the only credential that should reach its endpoint: an inherited ANTHROPIC_API_KEY would be sent too.
+  if (h.base === "claude" && h.endpoint.api_key.from !== "none" && !(h.env && "ANTHROPIC_API_KEY" in h.env)) delete env.ANTHROPIC_API_KEY;
   for (const [k, v] of Object.entries(plan.env)) env[k] = v && typeof v === "object" ? resolveSecret(v) : v;
   if (process.env.HC_TERMINAL_ID) hc(["label", process.env.HC_TERMINAL_ID, `harness=${name}`, `harness.rev=${h.meta.updated ?? ""}`]);
   if (typeof process.execve === "function") { process.execve(bin, [bin, ...plan.args], env); return null; }
@@ -648,7 +662,8 @@ async function call(url, init, timeoutMs) {
     let body = null; try { body = JSON.parse(text); } catch { body = null; }
     return { status: res.status, ms: Date.now() - t0, body, text, error: null };
   } catch (e) {
-    const cause = e.cause?.code || e.cause?.message || e.name === "TimeoutError" ? "timed out" : "";
+    const code = e.cause?.code || e.cause?.message || "";
+    const cause = e.name === "TimeoutError" || e.name === "AbortError" ? "timed out" : code;
     return { status: 0, ms: Date.now() - t0, body: null, text: "", error: `${e.message}${cause && !e.message.includes(cause) ? ` (${cause})` : ""}` };
   }
 }
