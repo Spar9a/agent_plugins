@@ -288,3 +288,73 @@ test("exec refuses a missing base binary, a broken file and an unknown harness",
   assert.match(run(["exec", "broken"], execEnv()).stderr, /line 1/);
   assert.match(run(["exec", "nope"], execEnv()).stderr, /no harness "nope"/);
 });
+
+// ---------------------------------------------------------------- test and models (fake gateway)
+
+import { spawn } from "node:child_process";
+import { before, after } from "node:test";
+const FAKE_GATEWAY = path.join(here, "..", "fixtures", "fake-gateway.cjs");
+let gateway, port, gwLog;
+before(async () => {
+  gwLog = path.join(os.tmpdir(), `gateway-${process.pid}.log`); fs.writeFileSync(gwLog, "");
+  gateway = spawn(process.execPath, [FAKE_GATEWAY], { env: { ...process.env, FAKE_GATEWAY_LOG: gwLog }, stdio: ["ignore", "pipe", "inherit"] });
+  port = await new Promise((resolve) => gateway.stdout.once("data", (d) => resolve(JSON.parse(String(d)).port)));
+});
+after(() => { gateway?.kill(); try { fs.unlinkSync(gwLog); } catch { /* gone */ } });
+const gwSeen = () => fs.readFileSync(gwLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const gw = (extra = {}) => ({ ...EXAMPLE, endpoint: { base_url: `http://127.0.0.1:${port}/`, api_key: { from: "env", name: "LITELLM_KEY" } }, ...extra });
+
+test("models lists the endpoint's ids (trailing slash in base_url is fine)", () => {
+  set(gw());
+  assert.deepEqual(json(["models", "claude-qwen", "--json"], { LITELLM_KEY: "sekrit" }), ["qwen3-coder-480b", "kimi-k2"]);
+  assert.equal(ok(["models", "claude-qwen"], { LITELLM_KEY: "sekrit" }).trim(), "qwen3-coder-480b\nkimi-k2");
+  const seen = gwSeen().filter((r) => r.path === "/v1/models");
+  assert.ok(seen.length >= 1 && seen.every((r) => r.auth));
+  assert.deepEqual(json(["models", "--json", JSON.stringify(gw())], { LITELLM_KEY: "sekrit" }), ["qwen3-coder-480b", "kimi-k2"], "a draft works too");
+});
+
+test("models with a bad key reports the status and body", () => {
+  set(gw());
+  const r = run(["models", "claude-qwen"], { LITELLM_KEY: "wrong" });
+  assert.equal(r.status, 1); assert.match(r.stderr, /401/); assert.match(r.stderr, /bad key/); assert.ok(!r.stderr.includes("wrong"));
+});
+
+test("test connection: ok, records tested/test_ok, shows status, latency and model", () => {
+  set(gw());
+  const t = json(["test", "claude-qwen", "--json"], { LITELLM_KEY: "sekrit" });
+  assert.equal(t.ok, true); assert.equal(t.status, 200); assert.equal(t.model, "qwen3-coder-480b"); assert.equal(typeof t.ms, "number");
+  const h = json(["show", "claude-qwen", "--json"]);
+  assert.equal(h.meta.test_ok, true); assert.match(h.meta.tested, /^20\d\d-/);
+  const call = gwSeen().filter((r) => r.path === "/v1/messages").pop();
+  assert.equal(call.model, "qwen3-coder-480b"); assert.equal(call.auth, true);
+  assert.match(ok(["test", "claude-qwen"], { LITELLM_KEY: "sekrit" }), /200 .*qwen3-coder-480b/);
+  const rows = json(["list", "--json"]);
+  assert.equal(rows.find((r) => r.name === "claude-qwen").test_ok, true);
+});
+
+test("test connection: wrong key fails with the gateway's message and marks the harness failing", () => {
+  set(gw());
+  const r = run(["test", "claude-qwen", "--json"], { LITELLM_KEY: "wrong" });
+  assert.equal(r.status, 1);
+  const t = JSON.parse(r.stdout);
+  assert.equal(t.ok, false); assert.equal(t.status, 401); assert.match(t.error, /bad key/);
+  assert.equal(json(["show", "claude-qwen", "--json"]).meta.test_ok, false);
+});
+
+test("test connection: codex base posts to chat/completions; unreachable and non-JSON bodies are reported", () => {
+  set(gw({ base: "codex", env: {} }));
+  const t = json(["test", "claude-qwen", "--json"], { LITELLM_KEY: "sekrit" });
+  assert.equal(t.ok, true); assert.equal(gwSeen().filter((r) => r.path === "/v1/chat/completions").length >= 1, true);
+  const dead = run(["test", "--json", JSON.stringify(gw({ endpoint: { base_url: "http://127.0.0.1:9", api_key: { from: "none" } } }))]);
+  assert.equal(dead.status, 1); const d = JSON.parse(dead.stdout); assert.equal(d.ok, false); assert.match(d.error, /ECONNREFUSED|connect|fetch failed/);
+  const html = run(["test", "--json", JSON.stringify(gw({ endpoint: { base_url: `http://127.0.0.1:${port}/html`, api_key: { from: "none" } } }))]);
+  assert.equal(html.status, 1); const hb = JSON.parse(html.stdout); assert.equal(hb.status, 502); assert.match(hb.error, /502/); assert.match(hb.error, /Bad gateway from nginx/); assert.ok(hb.error.length < 360, "body is cut to 300 chars");
+});
+
+test("test connection: a draft is tested without saving; an unset key refuses", () => {
+  const draft = gw();
+  const t = json(["test", "--json", JSON.stringify(draft)], { LITELLM_KEY: "sekrit" });
+  assert.equal(t.ok, true); assert.ok(!fs.existsSync(file("claude-qwen")));
+  const r = run(["test", "--json", JSON.stringify(draft)], { LITELLM_KEY: "" });
+  assert.equal(r.status, 1); assert.match(r.stderr + r.stdout, /LITELLM_KEY is not set/);
+});

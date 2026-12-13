@@ -300,8 +300,8 @@ function loadAll() {
   return out;
 }
 
-function saveHarness(h) {
-  h.meta = { ...h.meta, created: h.meta.created ?? now(), updated: now() };
+function saveHarness(h, { keepUpdated = false } = {}) {
+  h.meta = { ...h.meta, created: h.meta.created ?? now(), updated: keepUpdated && h.meta.updated ? h.meta.updated : now() };
   fs.mkdirSync(harnessesHome(), { recursive: true });
   const f = harnessFile(h.name);
   const tmp = `${f}.${process.pid}.tmp`;
@@ -623,6 +623,67 @@ function cmdExec(pos, flags) {
   process.exit(r.status ?? 1);
 }
 
+// ---------------------------------------------------------------- test and models
+
+/** The harness named by the argument, or the draft in --json (tested without saving). */
+function targetHarness(pos, flags, what) {
+  if (typeof flags.json === "string") return { h: draftFrom({ json: flags.json }), saved: false };
+  if (!pos[0]) throw new Usage(`usage: herdr-harness ${what} <name> [--json]  |  ${what} --json '<draft>'`);
+  return { h: loadHarness(pos[0]), saved: true };
+}
+
+function authHeaders(h) {
+  const ref = secretRef(h.endpoint.api_key ?? { from: "none" });
+  const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
+  if (ref) { const key = resolveSecret(ref); headers["x-api-key"] = key; headers.authorization = `Bearer ${key}`; }
+  return headers;
+}
+
+/** One HTTP call; { status, ms, body (parsed or text) , error } — never throws. */
+async function call(url, init, timeoutMs) {
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    const text = await res.text();
+    let body = null; try { body = JSON.parse(text); } catch { body = null; }
+    return { status: res.status, ms: Date.now() - t0, body, text, error: null };
+  } catch (e) {
+    const cause = e.cause?.code || e.cause?.message || e.name === "TimeoutError" ? "timed out" : "";
+    return { status: 0, ms: Date.now() - t0, body: null, text: "", error: `${e.message}${cause && !e.message.includes(cause) ? ` (${cause})` : ""}` };
+  }
+}
+
+/** A response's error text: the API's message when it has one, else status + the first 300 characters. */
+function describeFailure(r) {
+  if (r.error) return r.error;
+  const msg = r.body?.error?.message ?? r.body?.error ?? r.body?.message;
+  return `HTTP ${r.status}: ${typeof msg === "string" ? msg : r.text.slice(0, 300)}`;
+}
+
+async function cmdModels(pos, flags) {
+  const { h } = targetHarness(pos, flags, "models");
+  const r = await call(endpointUrl(h.endpoint.base_url, "/v1/models"), { method: "GET", headers: authHeaders(h) }, 5000);
+  if (r.error || r.status < 200 || r.status >= 300) throw new Failure(`could not fetch models from ${h.endpoint.base_url}: ${describeFailure(r)}`);
+  const ids = (Array.isArray(r.body?.data) ? r.body.data : Array.isArray(r.body?.models) ? r.body.models : []).map((m) => (typeof m === "string" ? m : m?.id)).filter(Boolean);
+  return flags.json ? JSON.stringify(ids) : ids.join("\n");
+}
+
+async function cmdTest(pos, flags) {
+  const { h, saved } = targetHarness(pos, flags, "test");
+  const kind = ADAPTERS[h.base].test;
+  const url = endpointUrl(h.endpoint.base_url, kind === "openai" ? "/v1/chat/completions" : "/v1/messages");
+  const body = { model: h.models.main, max_tokens: 1, messages: [{ role: "user", content: "ping" }] };
+  const r = await call(url, { method: "POST", headers: authHeaders(h), body: JSON.stringify(body) }, 10000);
+  const model = r.body?.model ?? null;
+  const shaped = kind === "openai" ? Array.isArray(r.body?.choices) : r.body?.type === "message" || Array.isArray(r.body?.content);
+  const ok = !r.error && r.status >= 200 && r.status < 300 && shaped;
+  const result = { ok, status: r.status, ms: r.ms, model, url, error: ok ? null : !r.error && r.status >= 200 && r.status < 300 ? `HTTP ${r.status} but not a ${kind} response: ${r.text.slice(0, 300)}` : describeFailure(r) };
+  if (saved) { h.meta.tested = now(); h.meta.test_ok = ok; saveHarness({ ...h, meta: { ...h.meta, updated: h.meta.updated } }, { keepUpdated: true }); }
+  const text = flags.json ? JSON.stringify(result) : ok ? `✓ ${result.status} OK · ${result.ms} ms · ${model ?? "model not reported"}` : `✗ ${result.error} (${result.ms} ms)`;
+  if (!ok) { process.stdout.write(text + "\n"); throw new Failure(`connection test failed for ${h.name}`); }
+  return text;
+}
+
 // ---------------------------------------------------------------- argv and main
 
 const VALUE_FLAGS = new Set(["to", "as"]);
@@ -660,7 +721,7 @@ const HELP = `herdr-harness — virtual harnesses: a base harness (claude, codex
 Files: ${harnessesHome()}/<name>.toml (HERDR_HARNESSES_HOME overrides). Keys are never stored:
 api_key = { from = "env", name = "VAR" } | { from = "keychain", item = "service" } | { from = "none" }.`;
 
-const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, exec: cmdExec, help: () => HELP };
+const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, exec: cmdExec, test: cmdTest, models: cmdModels, help: () => HELP };
 
 function main(argv = process.argv.slice(2)) {
   const { pos, flags } = parseArgv(argv);
