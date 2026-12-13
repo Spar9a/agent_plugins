@@ -1,11 +1,12 @@
 // Usage: what the coding agents cost, after t3code's Usage page. Cost and Tokens read local
 // transcripts through the `herdr-usage` CLI; Limits shows each CLI's subscription windows.
 // Props: { metric?: "cost" | "tokens" | "limits", days?: 1 | 7 | 30 | 90 } for a pane or tab;
-// { view: "model" | "prices" | "reset", ... } for the dialogs this mod opens over itself.
+// { view: "model" | "prices" | "reset", ... } for the dialogs this mod opens over itself;
+// { view: "button" } for a layout block that opens the page (the sidebar footer's button).
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { theme, props, home, exec, settings, checking, nextCommand, machines, notify, openOverlay, closeOverlay, shared, setShared, window as appWindow } from "herdr";
+import { theme, props, home, exec, settings, checking, nextCommand, machines, panes, run, notify, openOverlay, closeOverlay, shared, setShared, window as appWindow } from "herdr";
 import {
   METRICS, WINDOWS, PROVIDERS, PROVIDER_ORDER, providerLabel, formatUsd, formatTokens, formatPercent, formatCount, plural, periodLabel,
   view, rankProviders, rankModels, chartBars, costTypeSegments, tokenTypeSegments, speedSegments, inkColor, fade,
@@ -597,6 +598,19 @@ export default class Usage extends View {
     return this.dialog(t, div().text_size(15).font_semibold().child("Custom model prices"), "USD / million tokens", body, footer);
   }
 
+  /** A footer-sized button: goes to the open Usage tab, or opens one. */
+  launcher(t) {
+    return h_flex().size_full().items_center().justify_center().border_t(1).border_color(t.border)
+      .child(div().id("usage-open").size(28).rounded(7).flex().items_center().justify_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover)).tooltip("Usage")
+        .on_click(() => {
+          const open = panes().find((p) => p.mod === "usage");
+          if (open) run("pane.focus", { pane: open.pane });
+          else run("tab.new", { name: "Usage", mod: "usage" });
+        })
+        .child(svg("mods/usage/icon.svg").size(15).text_color(t.muted)));
+  }
+
   resetDialog(t) {
     const { overlay, label, provider, env } = props();
     const footer = h_flex().flex_1().gap(10).items_center().child(div().flex_1())
@@ -627,6 +641,7 @@ export default class Usage extends View {
     if (p.view === "model") return this.modelDialog(t);
     if (p.view === "prices") return this.pricesDialog(t);
     if (p.view === "reset") return this.resetDialog(t);
+    if (p.view === "button") return this.launcher(t);
     // A saved price or a used reset in a dialog: read again.
     const stamp = shared("usage.changed") ?? null;
     if (stamp !== this.changed) { this.changed = stamp; cx.timer.after(20, (cx) => { this.refresh(cx, true); cx.notify(); }); }

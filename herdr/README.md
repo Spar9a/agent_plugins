@@ -83,6 +83,12 @@ or **Usage: limits** from the command palette (or `herdr-app do tab.new --name U
   with its own chip. `herdr-usage` has to be installed there too.
 - The tab, period, hidden providers and machines are remembered.
 
+For a button in the sidebar footer, right of Settings, run `sh add-usage-button.sh`. Herdr's own
+layouts are read-only, so it duplicates `main` as `main-usage`, adds the button there and
+switches to it (a duplicate no longer follows Herdr's layout updates;
+`herdr-app do layout.switch --name main` goes back). The button goes to the open Usage tab, or
+opens one.
+
 Where the numbers come from:
 
 | Provider | Usage | Limits |
