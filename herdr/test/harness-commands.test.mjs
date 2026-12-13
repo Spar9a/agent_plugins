@@ -135,3 +135,83 @@ test("help and unknown commands", () => {
   const r = run(["bogus"]);
   assert.equal(r.status, 2);
 });
+
+// ---------------------------------------------------------------- links
+
+function linkFixtures(updated) {
+  fs.mkdirSync(path.join(cfg, "roles"), { recursive: true }); fs.mkdirSync(path.join(cfg, "templates"), { recursive: true });
+  fs.writeFileSync(path.join(cfg, "roles", "worker.md"), "---\nharness: claude-qwen\nmodel: \n---\nYou are a worker.\n");
+  fs.writeFileSync(path.join(cfg, "roles", "verifier.md"), "---\nharness: claude\n---\nYou verify.\n");
+  fs.writeFileSync(path.join(cfg, "templates", "feature-team.json"), JSON.stringify({ description: "d", roster: [{ role: "worker", count: 2 }], default_harness: "claude-qwen" }));
+  fs.writeFileSync(path.join(cfg, "templates", "pair.json"), JSON.stringify({ description: "d", roster: [], default_harness: "claude" }));
+  for (const [id, status, extra] of [["20261213-100000-auth", "live", { harness_override: "claude-qwen" }], ["20261213-110000-docs", "live", { members: { w1: { harness: "claude-qwen", role: "worker" }, v1: { harness: "claude" } } }], ["20261213-090000-old", "stopped", { harness_override: "claude-qwen" }]]) {
+    fs.mkdirSync(path.join(swarms, id), { recursive: true });
+    fs.writeFileSync(path.join(swarms, id, "swarm.json"), JSON.stringify({ id, title: id.slice(16), status, ...extra }));
+  }
+  setState({ terminals: [
+    { address: "t5", name: "qwen-pane", labels: { harness: "claude-qwen", "harness.rev": updated }, state: "live", status: { state: "idle" } },
+    { address: "t6", name: "stale", labels: { harness: "claude-qwen", "harness.rev": "2020-01-01T00:00:00Z" }, state: "live", status: { state: "working" } },
+    { address: "t7", name: "other", labels: { harness: "claude-kimi" }, state: "live", status: { state: "idle" } },
+  ] });
+}
+
+test("links finds roles, template defaults, running swarms and labelled terminals", () => {
+  set();
+  linkFixtures(json(["show", "claude-qwen", "--json"]).meta.updated);
+  const l = json(["links", "claude-qwen", "--json"]);
+  assert.deepEqual(l.roles.map((r) => r.role), ["worker"]);
+  assert.deepEqual(l.templates.map((t) => t.template), ["feature-team"]);
+  assert.deepEqual(l.swarms.map((s) => [s.id.slice(16), s.kind, s.member ?? null]), [["auth", "override", null], ["docs", "member", "w1"]]);
+  assert.deepEqual(l.terminals.map((t) => [t.address, t.outdated]), [["t5", false], ["t6", true]]);
+  assert.equal(l.count, 6);
+  const text = ok(["links", "claude-qwen"]);
+  assert.match(text, /role worker/); assert.match(text, /template feature-team/); assert.match(text, /terminal t6 stale \(outdated\)/);
+  assert.equal(json(["list", "--json"]).find((r) => r.name === "claude-qwen").links, 6);
+});
+
+test("links survives an unreachable core", () => {
+  set(); linkFixtures("x");
+  setState({ lsFails: true, terminals: [] });
+  const l = json(["links", "claude-qwen", "--json"]);
+  assert.deepEqual(l.terminals, []); assert.equal(l.roles.length, 1);
+});
+
+test("rm is refused while linked, lists the links, and works with --force", () => {
+  set(); linkFixtures("x");
+  const r = run(["rm", "claude-qwen"]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /role worker/); assert.match(r.stderr, /template feature-team/); assert.match(r.stderr, /swarm 20261213-100000-auth/); assert.match(r.stderr, /relink claude-qwen/);
+  assert.ok(fs.existsSync(file("claude-qwen")));
+  ok(["rm", "claude-qwen", "--force"]);
+  assert.ok(!fs.existsSync(file("claude-qwen")));
+});
+
+test("relink rewrites every link; rm then succeeds", () => {
+  set(); set({ ...EXAMPLE, name: "claude-kimi" }); linkFixtures("x");
+  const out = ok(["relink", "claude-qwen", "claude-kimi"]);
+  assert.match(out, /4 links/);
+  assert.match(fs.readFileSync(path.join(cfg, "roles", "worker.md"), "utf8"), /^---\nharness: claude-kimi\nmodel: \n---\nYou are a worker.\n$/);
+  assert.match(fs.readFileSync(path.join(cfg, "roles", "verifier.md"), "utf8"), /harness: claude\n/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cfg, "templates", "feature-team.json"), "utf8")).default_harness, "claude-kimi");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(swarms, "20261213-100000-auth", "swarm.json"), "utf8")).harness_override, "claude-kimi");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(swarms, "20261213-110000-docs", "swarm.json"), "utf8")).members.w1.harness, "claude-kimi");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(swarms, "20261213-090000-old", "swarm.json"), "utf8")).harness_override, "claude-qwen");
+  const l = json(["links", "claude-qwen", "--json"]);
+  assert.deepEqual([l.roles, l.templates, l.swarms], [[], [], []]);
+  assert.equal(run(["relink", "claude-qwen", "nope"]).status, 2);
+  assert.equal(run(["relink", "claude-qwen", "claude"]).status, 0, "relinking to a built-in is allowed");
+  assert.equal(run(["rm", "claude-qwen"]).status, 2, "terminals still use it");
+  setState({ terminals: [] });
+  ok(["rm", "claude-qwen"]);
+});
+
+test("rename moves the file, rewrites links and the programs entry", () => {
+  set(); linkFixtures("x");
+  ok(["rename", "claude-qwen", "claude-q2"]);
+  assert.ok(!fs.existsSync(file("claude-qwen"))); assert.ok(fs.existsSync(file("claude-q2")));
+  assert.equal(json(["show", "claude-q2", "--json"]).name, "claude-q2");
+  assert.match(fs.readFileSync(path.join(cfg, "roles", "worker.md"), "utf8"), /harness: claude-q2\n/);
+  assert.equal(programs().programs["claude-qwen"], undefined); assert.deepEqual(programs().programs["claude-q2"].run, ["herdr-harness", "exec", "claude-q2"]);
+  assert.equal(run(["rename", "claude-q2", "claude"]).status, 2);
+  set(); assert.equal(run(["rename", "claude-q2", "claude-qwen"]).status, 2, "target exists");
+});

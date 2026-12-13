@@ -356,7 +356,7 @@ function parseJsonFlag(flags, what) {
 function virtualRow(entry) {
   const h = entry.harness;
   if (!h) return { name: entry.name, builtin: false, error: entry.error, line: entry.line };
-  return { ...h, builtin: false, host: hostOf(h.endpoint.base_url), main_model: h.models.main, tested: h.meta.tested ?? null, test_ok: h.meta.test_ok ?? null, error: null, line: null };
+  return { ...h, builtin: false, host: hostOf(h.endpoint.base_url), main_model: h.models.main, tested: h.meta.tested ?? null, test_ok: h.meta.test_ok ?? null, links: findLinks(h.name).count, error: null, line: null };
 }
 
 function cmdList(_pos, flags) {
@@ -434,16 +434,148 @@ function cmdRm(pos, flags) {
   return `removed ${harnessFile(name)}`;
 }
 
-// ---------------------------------------------------------------- links (filled in by the links task)
+// ---------------------------------------------------------------- links
 
-function findLinks(_name) { return { roles: [], templates: [], swarms: [], terminals: [] }; }
+const FRONT = /^---\n([\s\S]*?)\n---\n?/;
+const LIVE_SWARM = new Set(["live", "paused"]);
+
+/** Role files whose front matter names a harness: [{role, file, harness}]. */
+function roleLinks() {
+  const dir = path.join(swarmConfigHome(), "roles");
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort()) {
+    const text = fs.readFileSync(path.join(dir, f), "utf8");
+    const m = text.match(FRONT);
+    const line = m ? m[1].split("\n").find((l) => /^harness:/.test(l)) : null;
+    if (line) out.push({ role: f.slice(0, -3), file: path.join(dir, f), harness: line.replace(/^harness:\s*/, "").trim() });
+  }
+  return out;
+}
+
+function templateLinks() {
+  const dir = path.join(swarmConfigHome(), "templates");
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort()) {
+    try { const t = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); if (t.default_harness) out.push({ template: f.slice(0, -5), file: path.join(dir, f), harness: t.default_harness }); } catch { /* unreadable */ }
+  }
+  return out;
+}
+
+/** Live and paused swarms: an override for every member, or members whose record names the harness. */
+function swarmLinks() {
+  if (!fs.existsSync(swarmHome())) return [];
+  const out = [];
+  for (const d of fs.readdirSync(swarmHome()).sort()) {
+    const f = path.join(swarmHome(), d, "swarm.json");
+    if (!fs.existsSync(f)) continue;
+    let m; try { m = JSON.parse(fs.readFileSync(f, "utf8")); } catch { continue; }
+    if (!LIVE_SWARM.has(m.status)) continue;
+    if (m.harness_override) out.push({ id: m.id ?? d, title: m.title ?? "", status: m.status, kind: "override", harness: m.harness_override, file: f });
+    for (const [name, rec] of Object.entries(m.members ?? {})) if (rec?.harness) out.push({ id: m.id ?? d, title: m.title ?? "", status: m.status, kind: "member", member: name, harness: rec.harness, file: f });
+  }
+  return out;
+}
+
+/** Terminals that `exec` labelled with this harness; outdated when their rev is not the file's updated stamp. */
+function terminalLinks(name, updated) {
+  const ls = hc(["ls", "--label", `harness=${name}`]);
+  if (!ls.ok) return [];
+  const out = [];
+  for (const t of ls.data?.terminals ?? []) {
+    if (t.state && t.state !== "live") continue;
+    const got = hc(["get", t.address]).data ?? {};
+    const rev = got.labels?.["harness.rev"] ?? null;
+    out.push({ address: t.address, name: t.name ?? got.name ?? null, status: typeof got.status === "object" ? got.status?.state ?? null : got.status ?? null, rev, outdated: updated ? rev !== updated : false });
+  }
+  return out;
+}
+
+function findLinks(name) {
+  let updated = null;
+  try { updated = readHarnessFile(name).meta.updated ?? null; } catch { /* broken or missing file: still list links */ }
+  const links = {
+    roles: roleLinks().filter((r) => r.harness === name).map(({ role, file }) => ({ role, file })),
+    templates: templateLinks().filter((t) => t.harness === name).map(({ template, file }) => ({ template, file })),
+    swarms: swarmLinks().filter((s) => s.harness === name).map(({ id, title, status, kind, member }) => ({ id, title, status, kind, ...(member ? { member } : {}) })),
+    terminals: terminalLinks(name, updated),
+  };
+  links.count = links.roles.length + links.templates.length + links.swarms.length + links.terminals.length;
+  return links;
+}
+
+/** Points every file link (roles, templates, live swarms) from one harness to another; returns how many changed. */
+function rewriteLinks(from, to) {
+  let n = 0;
+  for (const r of roleLinks().filter((r) => r.harness === from)) {
+    const text = fs.readFileSync(r.file, "utf8");
+    fs.writeFileSync(r.file, text.replace(FRONT, (all, body) => all.replace(body, body.split("\n").map((l) => (/^harness:/.test(l) ? `harness: ${to}` : l)).join("\n"))));
+    n++;
+  }
+  for (const t of templateLinks().filter((t) => t.harness === from)) {
+    const data = JSON.parse(fs.readFileSync(t.file, "utf8"));
+    data.default_harness = to;
+    fs.writeFileSync(t.file, JSON.stringify(data, null, 2) + "\n");
+    n++;
+  }
+  const files = new Set(swarmLinks().filter((s) => s.harness === from).map((s) => s.file));
+  for (const f of files) {
+    const m = JSON.parse(fs.readFileSync(f, "utf8"));
+    if (m.harness_override === from) { m.harness_override = to; n++; }
+    for (const rec of Object.values(m.members ?? {})) if (rec?.harness === from) { rec.harness = to; n++; }
+    fs.writeFileSync(f, JSON.stringify(m, null, 2) + "\n");
+  }
+  return n;
+}
+
+const linkLine = {
+  role: (r) => `role ${r.role} (${r.file})`,
+  template: (t) => `template ${t.template} (${t.file})`,
+  swarm: (s) => `swarm ${s.id} "${s.title}" ${s.kind === "override" ? "(all members)" : `member @${s.member}`}`,
+  terminal: (t) => `terminal ${t.address}${t.name ? ` ${t.name}` : ""}${t.outdated ? " (outdated)" : ""}`,
+};
 function linkLines(links) {
-  return [
-    ...links.roles.map((r) => `role ${r.role} (${r.file})`),
-    ...links.templates.map((t) => `template ${t.template} (${t.file})`),
-    ...links.swarms.map((s) => `swarm ${s.id} "${s.title}" ${s.kind === "override" ? "(all members)" : `member @${s.member}`}`),
-    ...links.terminals.map((t) => `terminal ${t.address}${t.name ? ` ${t.name}` : ""}${t.outdated ? " (outdated)" : ""}`),
-  ];
+  return [...links.roles.map(linkLine.role), ...links.templates.map(linkLine.template), ...links.swarms.map(linkLine.swarm), ...links.terminals.map(linkLine.terminal)];
+}
+
+function cmdLinks(pos, flags) {
+  const name = pos[0];
+  if (!name) throw new Usage("usage: herdr-harness links <name> [--json]");
+  const links = findLinks(name);
+  if (flags.json) return JSON.stringify(links);
+  const lines = linkLines(links);
+  return lines.length ? lines.join("\n") : `"${name}" is not linked anywhere`;
+}
+
+/** The target of a relink/rename must be usable: a virtual harness that loads, or a built-in. */
+function assertTarget(to) {
+  if (BUILTIN_NAMES.includes(to)) return;
+  loadHarness(to);
+}
+
+function cmdRelink(pos) {
+  const [from, to] = pos;
+  if (!from || !to) throw new Usage("usage: herdr-harness relink <from> <to>");
+  if (from === to) throw new Usage("from and to are the same harness");
+  assertTarget(to);
+  const n = rewriteLinks(from, to);
+  return `${n} link${n === 1 ? "" : "s"} now point at ${to}`;
+}
+
+function cmdRename(pos) {
+  const [from, to] = pos;
+  if (!from || !to) throw new Usage("usage: herdr-harness rename <old> <new>");
+  const h = loadHarness(from);
+  if (!validHarnessName(to)) throw new Usage(`"${to}" is not a valid harness name (a-z, 0-9, -, max 32, not a built-in)`);
+  if (fs.existsSync(harnessFile(to))) throw new Usage(`harness "${to}" already exists`);
+  h.name = to;
+  saveHarness(h);
+  fs.unlinkSync(harnessFile(from));
+  removeProgramsEntry(from);
+  writeProgramsEntry(to, h.base);
+  const n = rewriteLinks(from, to);
+  return `renamed ${from} → ${to}; ${n} link${n === 1 ? "" : "s"} rewritten`;
 }
 
 // ---------------------------------------------------------------- argv and main
@@ -483,7 +615,7 @@ const HELP = `herdr-harness — virtual harnesses: a base harness (claude, codex
 Files: ${harnessesHome()}/<name>.toml (HERDR_HARNESSES_HOME overrides). Keys are never stored:
 api_key = { from = "env", name = "VAR" } | { from = "keychain", item = "service" } | { from = "none" }.`;
 
-const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, help: () => HELP };
+const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, help: () => HELP };
 
 function main(argv = process.argv.slice(2)) {
   const { pos, flags } = parseArgv(argv);
