@@ -463,8 +463,8 @@ function post(id, { from, text, kind, to, delivered: preDelivered, undelivered: 
   const members = liveMembers(id);
   const k = kind ?? kindOf(text);
   let recipientsOf = to ?? mentions(text);
-  // A report nobody is addressed to is for the coordinator.
-  if (!recipientsOf.length && (k === "done" || k === "blocked" || k === "question") && from !== "coordinator") recipientsOf = ["coordinator"];
+  // A report nobody is addressed to follows the member's connections: its reports target, and for DONE its verifiers and mergers.
+  if (!recipientsOf.length && (k === "done" || k === "blocked" || k === "question") && from !== "coordinator") recipientsOf = routeFor(readMeta(id).members ?? {}, from, k);
   const p = withLock(id, () => {
     const seq = readBoard(id).posts.reduce((m, x) => Math.max(m, x.seq), 0) + 1;
     const line = { seq, at: Date.now(), from, to: recipientsOf, kind: k, text, delivered: preDelivered ?? [], undelivered: preUndelivered ?? [] };
@@ -586,12 +586,12 @@ function fillPrompt(prompt, vars) {
 
 function loadTemplates() {
   const out = {};
-  for (const [name, t] of Object.entries(BUILTIN_TEMPLATES)) out[name] = { name, ...t, default_harness: null, source: "default" };
+  for (const [name, t] of Object.entries(BUILTIN_TEMPLATES)) out[name] = { name, ...t, default_harness: null, plan: null, source: "default" };
   const d = path.join(configHome(), "templates");
   if (fs.existsSync(d)) for (const f of fs.readdirSync(d).filter((f) => f.endsWith(".json")).sort()) {
     const name = f.slice(0, -5);
     if (!validRole(name)) continue;
-    try { const t = JSON.parse(fs.readFileSync(path.join(d, f), "utf8")); out[name] = { name, description: t.description ?? "", roster: Array.isArray(t.roster) ? t.roster : [], default_harness: t.default_harness || null, source: "custom" }; } catch { /* unreadable template */ }
+    try { const t = JSON.parse(fs.readFileSync(path.join(d, f), "utf8")); out[name] = { name, description: t.description ?? "", roster: Array.isArray(t.roster) ? t.roster : [], default_harness: t.default_harness || null, plan: t.plan && Array.isArray(t.plan.members) ? t.plan : null, source: "custom" }; } catch { /* unreadable template */ }
   }
   return out;
 }
@@ -803,6 +803,50 @@ function cmdMerge(pos, flags) {
   throw new GitError(`conflict merging ${rec.branch} into ${g.integration}: ${files.join(", ")} (aborted; swarm merge ${name} --keep leaves it for resolution)`);
 }
 
+// ---------------------------------------------------------------- plans (I/O)
+
+const listFlag = (v) => (v == null ? [] : String(v).split(",").map((x) => x.trim()).filter(Boolean));
+
+/** A member's connections: from --reports-to/--verified-by/--merged-by, else the plan entry, else the coordinator. Targets must exist. */
+function memberConnections(meta, name, flags, planned, def = null) {
+  const known = new Set(["coordinator", ...Object.keys(meta.members ?? {}), ...(meta.plan?.members ?? []).map((m) => m.name)]);
+  const fromFlags = flags["reports-to"] != null || flags["verified-by"] != null || flags["merged-by"] != null;
+  let conn;
+  if (fromFlags) {
+    conn = { reports_to: flags["reports-to"] ? String(flags["reports-to"]) : "coordinator", edges: [...listFlag(flags["verified-by"]).map((to) => ({ to, kind: "verifies" })), ...listFlag(flags["merged-by"]).map((to) => ({ to, kind: "merges" }))] };
+    for (const to of [conn.reports_to, ...conn.edges.map((e) => e.to)]) {
+      if (to === name) throw new Usage(`@${name} cannot connect to itself`);
+      if (!known.has(to)) throw new Usage(`unknown member "${to}" in @${name}'s connections (known: ${[...known].join(", ")})`);
+    }
+  } else if (planned) conn = planConnections(meta.plan, name);
+  else conn = { reports_to: def?.reports_to || "coordinator", edges: [] }; // the role's own default (may name a role)
+  return conn;
+}
+
+/** The swarm's plan as it stands: started members from the registry (with their connections), then planned members not yet started. */
+function effectivePlan(meta, extra = null) {
+  const members = [];
+  const edges = [];
+  const push = (name, rec, planned) => {
+    const p = (meta.plan?.members ?? []).find((m) => m.name === name);
+    members.push({ name, role: rec.role, harness: rec.harness ?? "", model: rec.model ?? "", goal: p?.goal ?? "", planned });
+    edges.push({ from: name, to: rec.reports_to || "coordinator", kind: "reports" });
+    for (const e of rec.edges ?? []) edges.push({ from: name, to: e.to, kind: e.kind });
+  };
+  for (const [name, rec] of Object.entries(meta.members ?? {})) if (!(extra && extra.name === name)) push(name, rec, false);
+  if (extra) push(extra.name, extra, false);
+  for (const m of meta.plan?.members ?? []) if (!members.some((x) => x.name === m.name)) { members.push({ ...m, planned: true }); for (const e of (meta.plan.edges ?? []).filter((e) => e.from === m.name)) edges.push(e); }
+  return { members, edges };
+}
+
+function cmdPlan(_pos, flags) {
+  const id = requireSwarm(flags);
+  const plan = effectivePlan(readMeta(id));
+  if (flags.json) return JSON.stringify(plan);
+  if (!plan.members.length) return "(no members planned or started)";
+  return plan.members.map((m) => `${m.name.padEnd(14)} ${m.role.padEnd(11)} ${m.planned ? "planned" : "started"}  reports to @${plan.edges.find((e) => e.from === m.name && e.kind === "reports")?.to ?? "coordinator"}${plan.edges.filter((e) => e.from === m.name && e.kind !== "reports").map((e) => `; ${e.kind} → @${e.to}`).join("")}${m.goal ? `  (${m.goal})` : ""}`).join("\n");
+}
+
 // ---------------------------------------------------------------- protocol text
 
 function protocolText(role, vars = {}) {
@@ -932,15 +976,18 @@ function cmdAdd(pos, flags, brief) {
   if (!name) throw new Usage("usage: swarm add <name> [--role ROLE] [--harness H] [--model M] [--args \"…\"] [--cwd DIR] [--permission-mode M] -- \"<brief>\"");
   if (!validName(name)) throw new Usage(`invalid name "${name}": a-z, 0-9, - and _, starting with a letter, max 32; not all/you/coordinator`);
   if (!brief) throw new Usage("a brief is required after --");
-  const role = String(flags.role ?? "worker");
+  const meta0 = readMeta(id);
+  const planned = (meta0.plan?.members ?? []).find((m) => m.name === name) ?? null;
+  const role = String(flags.role ?? planned?.role ?? "worker");
   const roles = loadRoles();
   const def = roles[role];
   if (!def) throw new Usage(`unknown role "${role}" (have: ${Object.keys(roles).join(", ")}); add it with swarm config set ${role} --json '{...}'`);
   if (role === "coordinator") throw new Usage("the coordinator is started by swarm new or swarm start, not swarm add");
   if (liveMembers(id).some((m) => m.name === name)) throw new Usage(`name "${name}" is taken in this swarm`);
-  const meta = readMeta(id);
-  const harnessName = resolveHarness({ flag: flags.harness, role: def, meta });
-  const model = flags.model != null ? String(flags.model) : def.model || null;
+  const meta = meta0;
+  const harnessName = resolveHarness({ flag: flags.harness ?? (planned?.harness || null), role: def, meta });
+  const model = flags.model != null ? String(flags.model) : planned?.model || def.model || null;
+  const conn = memberConnections(meta, name, flags, planned, def);
   let args = flags.args != null ? String(flags.args) : def.args || "";
   const perm = flags["permission-mode"] ? String(flags["permission-mode"]) : null;
   if (perm) {
@@ -951,9 +998,9 @@ function cmdAdd(pos, flags, brief) {
   const tree = flags.cwd ? null : memberWorktree(id, name, { integrates: Boolean(def.integrates) });
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : tree?.cwd ?? meta.cwd;
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : []), ...(tree ? [`swarm.branch=${tree.branch}`] : [])];
-  const task = `You are @${name} in swarm "${meta.title}" (${id}).${tree ? tree.integrates ? `\nYou work in the swarm's integration worktree ${tree.cwd} on branch ${tree.branch}.` : `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${brief}`;
+  const task = `You are @${name} in swarm "${meta.title}" (${id}).${tree ? tree.integrates ? `\nYou work in the swarm's integration worktree ${tree.cwd} on branch ${tree.branch}.` : `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n${connectionsText(effectivePlan(meta, { name, role, ...conn }), name)}\n\n## Your brief\n\n${brief}`;
   const { address, sent, reason } = launchMember({ id, title: meta.title, name, role, kind: "worker", harnessName, model, args, cwd, task, labels, branch: tree?.branch ?? null, integrates: Boolean(tree?.integrates) });
-  updateMeta(id, (m) => { m.members = m.members ?? {}; m.members[name] = { role, harness: harnessName, model, args, brief, cwd, reports_to: def.reports_to || "coordinator", address, started: Date.now(), ...(tree ? { worktree: tree.worktree, branch: tree.branch, integrates: Boolean(tree.integrates) } : {}) }; });
+  updateMeta(id, (m) => { m.members = m.members ?? {}; m.members[name] = { role, harness: harnessName, model, args, brief, cwd, reports_to: conn.reports_to, edges: conn.edges, address, started: Date.now(), ...(tree ? { worktree: tree.worktree, branch: tree.branch, integrates: Boolean(tree.integrates) } : {}) }; });
   if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}, resolve it, then swarm redeliver\n`);
   post(id, { from: selfName(id, flags), text: brief, kind: "assign", to: [name], delivered: sent === false ? [] : [name], undelivered: sent === false ? [name] : [], skipDelivery: true });
   return `@${name} started as ${address} (${role}, ${harnessName}${model ? `, ${model}` : ""})`;
@@ -979,19 +1026,27 @@ function cmdStart(pos, flags) {
   assertNoBypass(launchCommand(h, { model, args, kind: "coordinator", home: os.homedir() }), "the coordinator launch command");
   const templates = loadTemplates();
   if (templateName && !templates[templateName]) throw new Usage(`unknown template "${templateName}" (have: ${Object.keys(templates).join(", ")})`);
-  const roster = checkRoster(flags.roster ? parseRosterArg(flags.roster) : templateName ? templates[templateName].roster : [], roles);
+  let plan;
+  if (flags.plan) {
+    const raw = String(flags.plan);
+    let parsed;
+    try { parsed = JSON.parse(raw.trim().startsWith("{") ? raw : fs.readFileSync(raw, "utf8")); } catch (e) { throw new Usage(`--plan must be JSON or a JSON file: ${e.message}`); }
+    plan = normalizePlan(parsed, roles);
+  } else if (!flags.roster && templateName && templates[templateName].plan) plan = normalizePlan(templates[templateName].plan, roles);
+  else plan = planFromRoster(checkRoster(flags.roster ? parseRosterArg(flags.roster) : templateName ? templates[templateName].roster : [], roles));
+  const roster = rosterFromPlan(plan);
   const meta = createSwarm(title, cwd, null);
   const id = meta.id;
   let g;
   try { g = setupGit(id, cwd, { worktrees: !flags["no-worktrees"] }); }
   catch (e) { const m = readMeta(id); m.status = "failed"; m.error = e.message; writeMeta(id, m); throw e; }
-  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.coordinator_launched = true; m.git = g; if (override) m.harness_override = override; });
+  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.plan = plan; m.coordinator_launched = true; m.git = g; if (override) m.harness_override = override; });
   const coordinatorCwd = g.worktrees ? inTree(g, wtDir(id, "_integration")) : cwd;
   systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
-  const names = rosterNames(roster);
+  const names = plan.members;
   const rosterText = names.length
-    ? `\n\n## Roster\n\nThe person chose ${templateName ? `the template "${templateName}"` : "this roster"}. Before posting the plan, start exactly these members with swarm add, each with a real brief (goal, owned files, forbidden files, done criteria, verify command, the other members' names):\n${names.map((n) => `- @${n.name}: \`swarm add ${n.name} --role ${n.role} -- "<brief>"\``).join("\n")}\nDo not start others unless the work turns out to need them.`
+    ? `\n\n## Roster\n\nThe person chose ${flags.plan ? "this plan" : templateName ? `the template "${templateName}"` : "this roster"}. Before posting the plan, start exactly these members with swarm add, each with a real brief (goal, owned files, forbidden files, done criteria, verify command, the other members' names). Their role, harness, model and connections are already set; you write the brief:\n${planText(plan)}\nDo not start others unless the work turns out to need them.`
     : "";
   const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new, and the person already sees the board, so do not run swarm open. The person's task follows.\n\n## Task\n\n${task}${rosterText}`;
   let launched;
@@ -1108,7 +1163,7 @@ function cmdRestart(pos, flags) {
   if (current) endMember(current);
   const tree = rec.worktree ? memberWorktree(id, name, { integrates: Boolean(rec.integrates) }) : null;
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${rec.role}`, `swarm.harness=${rec.harness}`, ...(rec.model ? [`swarm.model=${rec.model}`] : []), ...(tree ? [`swarm.branch=${tree.branch}`] : [])];
-  const task = `You are @${name} in swarm "${meta.title}" (${id}). You were restarted; your earlier work may be partly done, check before redoing it.${tree ? tree.integrates ? `\nYou work in the swarm's integration worktree ${tree.cwd} on branch ${tree.branch}.` : `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${rec.brief}`;
+  const task = `You are @${name} in swarm "${meta.title}" (${id}). You were restarted; your earlier work may be partly done, check before redoing it.${tree ? tree.integrates ? `\nYou work in the swarm's integration worktree ${tree.cwd} on branch ${tree.branch}.` : `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n${connectionsText(effectivePlan(meta), name)}\n\n## Your brief\n\n${rec.brief}`;
   const { address, sent, reason } = launchMember({ id, title: meta.title, name, role: rec.role, kind: rec.role === "coordinator" ? "coordinator" : "worker", harnessName: rec.harness, model: rec.model, args: rec.args, cwd: tree?.cwd ?? rec.cwd, task, labels, branch: tree?.branch ?? null, integrates: Boolean(tree?.integrates) });
   updateMeta(id, (m) => { m.members[name] = { ...rec, address, started: Date.now(), restarts: (rec.restarts ?? 0) + 1 }; });
   if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}\n`);
@@ -1220,13 +1275,15 @@ function cmdTemplates(pos, flags) {
   if (sub === "set") {
     let patch;
     try { patch = JSON.parse(String(flags.json ?? "")); } catch { throw new Usage("usage: swarm templates set <name> --json '{\"description\":\"…\",\"roster\":[{\"role\":\"worker\",\"count\":2}]}'"); }
-    const roster = checkRoster(patch.roster ?? templates[name]?.roster ?? [], loadRoles());
+    // A plan (members + edges) sets the roster; an explicit roster edit drops a stored plan.
+    const plan = patch.plan ? normalizePlan(patch.plan, loadRoles()) : patch.roster ? null : templates[name]?.plan ?? null;
+    const roster = checkRoster(plan ? rosterFromPlan(plan) : patch.roster ?? templates[name]?.roster ?? [], loadRoles());
     const description = String(patch.description ?? templates[name]?.description ?? "");
     assertOneLine(description, "description");
     const defaultHarness = patch.default_harness !== undefined ? (patch.default_harness ? String(patch.default_harness) : null) : templates[name]?.default_harness ?? null;
     if (defaultHarness && !loadHarnesses()[defaultHarness]) throw new Usage(`default_harness names an unknown harness "${defaultHarness}" (known: ${Object.keys(loadHarnesses()).join(", ")})`);
     fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(d, `${name}.json`), JSON.stringify({ description, roster, ...(defaultHarness ? { default_harness: defaultHarness } : {}) }, null, 2) + "\n");
+    fs.writeFileSync(path.join(d, `${name}.json`), JSON.stringify({ description, roster, ...(defaultHarness ? { default_harness: defaultHarness } : {}), ...(plan ? { plan } : {}) }, null, 2) + "\n");
     return `${name}: ${roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}${defaultHarness ? ` (default harness: ${defaultHarness})` : ""}`;
   }
   if (sub === "rm") {
@@ -1345,9 +1402,14 @@ function cmdBoard(_pos, flags) {
   }).join("\n");
 }
 
+function withConnections(id, list) {
+  const reg = readMeta(id).members ?? {};
+  return list.map((m) => ({ ...m, reports_to: reg[m.name]?.reports_to ?? m.reports_to ?? null, edges: reg[m.name]?.edges ?? [] }));
+}
+
 function cmdMembers(_pos, flags) {
   const id = requireSwarm(flags);
-  const ms = allMembers(id);
+  const ms = withConnections(id, allMembers(id));
   if (flags.json) return JSON.stringify(ms);
   if (!ms.length) return "(no members)";
   const w = Math.max(...ms.map((m) => m.name.length)) + 1;
@@ -1532,7 +1594,7 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
 The current swarm is the caller's own (hc labels), else --swarm <id> / $SWARM_ID, else the newest live one.
 Files: ${swarmHome()}/<id>/{swarm.json,board.jsonl}`;
 
-const VALUE_FLAGS = new Set(["args", "model", "harness", "title", "cwd", "reason", "swarm", "as", "kind", "since", "last", "mentions", "role", "permission-mode", "name", "agent", "harness-all", "to", "base"]);
+const VALUE_FLAGS = new Set(["args", "model", "harness", "title", "cwd", "reason", "swarm", "as", "kind", "since", "last", "mentions", "role", "permission-mode", "name", "agent", "harness-all", "to", "base", "plan", "reports-to", "verified-by", "merged-by"]);
 
 /** `--k v`, `--k=v`, bare `--k`; `--` ends flags. A value flag always takes the next token, even one starting with dashes (`--args "--thinking high"`). */
 function parseArgv(argv) {
@@ -1559,7 +1621,7 @@ function parseArgv(argv) {
   return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
 }
 
-const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, layout: cmdLayout, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol, merge: cmdMerge, branches: cmdBranches, finish: cmdFinish, "open-all": cmdOpenAll };
+const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, layout: cmdLayout, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol, merge: cmdMerge, branches: cmdBranches, finish: cmdFinish, "open-all": cmdOpenAll, plan: cmdPlan };
 
 function main(argv = process.argv.slice(2)) {
   const [cmd, ...more] = argv;

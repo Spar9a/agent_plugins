@@ -598,7 +598,7 @@ test("start --template puts the roster in the coordinator's first message", () =
   const task = last.template.task;
   assert.match(task, /## Roster/);
   for (const n of ["worker-1", "worker-2", "verifier-1", "monitor-1"]) assert.ok(task.includes(`@${n}`), n);
-  assert.match(task, /swarm add worker-1 --role worker/);
+  assert.match(task, /swarm add worker-1 -- "<brief>"/);
   const id = swarmDirs()[0];
   assert.equal(readJson(id).template, "feature-team");
   assert.deepEqual(readJson(id).roster, [{ role: "worker", count: 2 }, { role: "verifier", count: 1 }, { role: "monitor", count: 1 }]);
@@ -771,4 +771,91 @@ test("redeliver resends a coordinator's kept first message once it is no longer 
   assert.ok(!fs.existsSync(kept));
   const sent = hcLog().filter((a) => a[0] === "send" && a[1] === addr).pop();
   assert.match(sent[2], /## Task/); assert.match(sent[2], /Kept/);
+});
+
+// ---------------------------------------------------------------- plans: templates, start, add, routing
+
+const PLAN = { members: [{ name: "worker-1", role: "worker", harness: "claude", model: "", goal: "the parser" }, { name: "verifier-1", role: "verifier" }, { name: "integrator-1", role: "integrator" }], edges: [{ from: "worker-1", to: "verifier-1", kind: "verifies" }, { from: "worker-1", to: "integrator-1", kind: "merges" }] };
+const planLive = (id, names) => fs.writeFileSync(state, JSON.stringify({ terminals: [{ address: "t1", labels: { swarm: id, "swarm.name": "coordinator", "swarm.role": "coordinator" }, state: "live", status: { state: "idle" } }, ...names.map((n, i) => ({ address: `t${i + 2}`, name: n, labels: { swarm: id, "swarm.name": n, "swarm.role": n.split("-")[0] }, state: "live", status: { state: "idle" } }))] }));
+
+test("templates set with a plan stores it with a derived roster; a bad plan is refused", () => {
+  assert.equal(swarm(["templates", "set", "graph", "--json", JSON.stringify({ description: "designed", plan: PLAN })]).status, 0);
+  const t = JSON.parse(swarm(["templates", "--json"]).stdout).find((x) => x.name === "graph");
+  assert.deepEqual(t.roster, [{ role: "worker", count: 1 }, { role: "verifier", count: 1 }, { role: "integrator", count: 1 }]);
+  assert.equal(t.plan.members.length, 3); assert.equal(t.plan.edges.filter((e) => e.kind === "reports").length, 3);
+  const r = swarm(["templates", "set", "bad", "--json", JSON.stringify({ plan: { members: [{ name: "x", role: "ghost" }] } })]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /ghost/);
+  assert.equal(JSON.parse(swarm(["templates", "--json"]).stdout).find((x) => x.name === "pair").plan, null, "roster-only templates have no plan");
+});
+
+test("start --plan stores the plan and describes the connections; a roster template derives one", () => {
+  const r = swarm(["start", "Parse it", "--plan", JSON.stringify(PLAN), "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const id = r.stdout.split("\n")[0].trim();
+  assert.equal(readJson(id).plan.members[0].goal, "the parser");
+  const task = JSON.parse(fs.readFileSync(state, "utf8")).lastRun.template.task;
+  assert.match(task, /@worker-1: `swarm add worker-1 -- "<brief>"` \(worker on claude; goal: the parser\)/);
+  assert.match(task, /@verifier-1 verifies @worker-1/);
+  const file = path.join(tmp, "plan.json"); fs.writeFileSync(file, JSON.stringify(PLAN));
+  assert.equal(swarm(["start", "From file", "--plan", file, "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" }).status, 0);
+  const bad = swarm(["start", "Bad", "--plan", JSON.stringify({ members: [{ name: "coordinator" }] }), "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  assert.equal(bad.status, 2); assert.equal(swarmDirs().length, 2, "nothing created for a bad plan");
+  const t = swarm(["start", "Pipe", "--template", "pipeline", "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  const id3 = t.stdout.split("\n")[0].trim();
+  assert.deepEqual(readJson(id3).plan.edges.filter((e) => e.from === "worker-1").map((e) => e.kind).sort(), ["merges", "reports"]);
+});
+
+test("add takes role, harness and connections from the plan; flags add connections for ad-hoc members", () => {
+  const r = swarm(["start", "Parse it", "--plan", JSON.stringify(PLAN), "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  const id = r.stdout.split("\n")[0].trim();
+  assert.equal(swarm(["add", "worker-1", "--swarm", id, "--", "Parse"], { HC_TERMINAL_ID: "" }).status, 0);
+  const w1 = readJson(id).members["worker-1"];
+  assert.equal(w1.role, "worker"); assert.equal(w1.harness, "claude"); assert.equal(w1.reports_to, "coordinator");
+  assert.deepEqual(w1.edges, [{ to: "verifier-1", kind: "verifies" }, { to: "integrator-1", kind: "merges" }]);
+  const task = JSON.parse(fs.readFileSync(state, "utf8")).lastRun.template.task;
+  assert.match(task, /You report to @coordinator\. Your DONE also reaches @verifier-1 \(verifies your work\) and @integrator-1 \(merges your branch\)\./);
+  assert.equal(swarm(["add", "verifier-1", "--swarm", id, "--", "Verify"], { HC_TERMINAL_ID: "" }).status, 0);
+  assert.equal(readJson(id).members["verifier-1"].role, "verifier");
+  assert.match(JSON.parse(fs.readFileSync(state, "utf8")).lastRun.template.task, /You verify @worker-1's work/);
+  assert.equal(swarm(["add", "extra", "--swarm", id, "--reports-to", "worker-1", "--verified-by", "verifier-1", "--", "Help"], { HC_TERMINAL_ID: "" }).status, 0);
+  const extra = readJson(id).members.extra;
+  assert.equal(extra.reports_to, "worker-1"); assert.deepEqual(extra.edges, [{ to: "verifier-1", kind: "verifies" }]);
+  const bad = swarm(["add", "extra2", "--swarm", id, "--reports-to", "nobody", "--", "x"], { HC_TERMINAL_ID: "" });
+  assert.equal(bad.status, 2); assert.match(bad.stderr, /nobody/);
+  const plan = JSON.parse(swarm(["plan", "--swarm", id, "--json"], { HC_TERMINAL_ID: "" }).stdout);
+  assert.deepEqual(plan.members.map((m) => [m.name, m.planned]), [["worker-1", false], ["verifier-1", false], ["extra", false], ["integrator-1", true]]);
+  assert.ok(plan.edges.some((e) => e.from === "extra" && e.to === "worker-1" && e.kind === "reports"));
+  assert.match(swarm(["plan", "--swarm", id], { HC_TERMINAL_ID: "" }).stdout, /integrator-1 .*planned/);
+});
+
+test("unaddressed DONE is routed along the edges; BLOCKED to the reports target; a retired verifier is skipped", () => {
+  const r = swarm(["start", "Parse it", "--plan", JSON.stringify(PLAN), "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  const id = r.stdout.split("\n")[0].trim();
+  for (const n of ["worker-1", "verifier-1", "integrator-1"]) assert.equal(swarm(["add", n, "--swarm", id, "--", "go"], { HC_TERMINAL_ID: "" }).status, 0);
+  planLive(id, ["worker-1", "verifier-1", "integrator-1"]);
+  fs.writeFileSync(log, "");
+  const p = swarm(["post", "--swarm", id, "--as", "worker-1", "DONE parser written"], { HC_TERMINAL_ID: "" });
+  assert.equal(p.status, 0, p.stderr);
+  const sentTo = hcLog().filter((a) => a[0] === "send").map((a) => a[1]).sort();
+  assert.deepEqual(sentTo, ["t1", "t3", "t4"], "coordinator, verifier-1, integrator-1");
+  const last = posts(id).pop();
+  assert.deepEqual(last.to, ["coordinator", "verifier-1", "integrator-1"]);
+  fs.writeFileSync(log, "");
+  swarm(["post", "--swarm", id, "--as", "worker-1", "BLOCKED need a decision"], { HC_TERMINAL_ID: "" });
+  assert.deepEqual(hcLog().filter((a) => a[0] === "send").map((a) => a[1]), ["t1"]);
+  planLive(id, ["worker-1", "integrator-1"]);
+  fs.writeFileSync(log, "");
+  const p2 = swarm(["post", "--swarm", id, "--as", "worker-1", "DONE again"], { HC_TERMINAL_ID: "" });
+  assert.equal(p2.status, 0);
+  assert.deepEqual(hcLog().filter((a) => a[0] === "send").map((a) => a[1]).sort(), ["t1", "t3"]);
+  assert.match(p2.stdout, /unknown members: @verifier-1/);
+  const m = JSON.parse(swarm(["members", "--swarm", id, "--json"], { HC_TERMINAL_ID: "" }).stdout);
+  assert.equal(m.find((x) => x.name === "worker-1").reports_to, "coordinator");
+});
+
+test("an old swarm without a plan: plan --json derives edges from reports_to", () => {
+  const id = newSwarm();
+  assert.equal(swarm(["add", "w1", "--", "x"]).status, 0);
+  const plan = JSON.parse(swarm(["plan", "--json"]).stdout);
+  assert.deepEqual(plan.edges, [{ from: "w1", to: "coordinator", kind: "reports" }]);
 });
