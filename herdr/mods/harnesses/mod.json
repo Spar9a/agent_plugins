@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Harnesses",
+  "size": 380,
+  "palette": [
+    { "title": "Harnesses", "command": "tab.new", "args": { "name": "Harnesses", "mod": "harnesses" }, "words": "harness virtual endpoint model litellm openrouter gateway api key" }
+  ]
+}
