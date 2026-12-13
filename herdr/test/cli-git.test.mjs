@@ -158,3 +158,112 @@ test("merge refuses a swarm without worktrees and an unknown member", () => {
   assert.equal(swarm(["merge", "nobody", "--swarm", id2]).status, 2);
   assert.deepEqual(branches(id2).members, []);
 });
+
+// ---------------------------------------------------------------- finish, open-all, archive, roles, protocol
+
+const ghLogRows = () => fs.readFileSync(ghLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const bareOrigin = () => { const bare = path.join(tmp, "origin.git"); git(tmp, "init", "-q", "--bare", bare); git(repo, "remote", "add", "origin", bare); git(repo, "push", "-q", "origin", "main"); return bare; };
+
+test("finish refuses unmerged live workers, then pushes and opens the PR", () => {
+  const bare = bareOrigin();
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  commit(wt(id, "w1"), "a.txt", "a\n", "w1: add a");
+  setLive(id, ["w1"]);
+  ok(["post", "--swarm", id, "--as", "w1", "DONE added a.txt. Verified: ls"]);
+  let r = swarm(["finish", "--swarm", id]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /w1/); assert.match(r.stderr, /not merged/);
+  assert.equal(meta(id).status, "live");
+  ok(["merge", "w1", "--swarm", id]);
+  const out = ok(["finish", "--swarm", id]);
+  assert.match(out, /https:\/\/github.com\/o\/r\/pull\/7/);
+  assert.ok(git(tmp, "-C", bare, "branch").includes(`swarm/${id}/integration`), "integration branch pushed");
+  const call = ghLogRows().find((c) => c.args[0] === "pr" && c.args[1] === "create");
+  assert.ok(call);
+  const a = call.args;
+  assert.equal(a[a.indexOf("--base") + 1], "main"); assert.equal(a[a.indexOf("--head") + 1], `swarm/${id}/integration`);
+  assert.match(a[a.indexOf("--title") + 1], /Ship feature/);
+  assert.match(call.body, /Ship feature/); assert.match(call.body, /DONE added a.txt/); assert.match(call.body, /@w1/);
+  const m = meta(id);
+  assert.equal(m.pr, "https://github.com/o/r/pull/7"); assert.equal(m.status, "done");
+  assert.ok(board(id).some((p) => p.kind === "system" && /pull\/7/.test(p.text)));
+  assert.equal(branches(id).integration.pr, "https://github.com/o/r/pull/7");
+});
+
+test("finish: --no-pr marks done without gh; no origin fails naming the branch; --force skips the merge check; dirty integration refused", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  commit(wt(id, "w1"), "a.txt", "a\n", "w1: add a");
+  setLive(id, ["w1"]);
+  let r = swarm(["finish", "--swarm", id, "--force"]);
+  assert.equal(r.status, 1); assert.match(r.stderr, new RegExp(`swarm/${id}/integration`)); assert.match(r.stderr, /origin/);
+  assert.equal(meta(id).status, "live");
+  fs.writeFileSync(path.join(wt(id, "_integration"), "junk.txt"), "x");
+  r = swarm(["finish", "--swarm", id, "--no-pr", "--force"]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /uncommitted/);
+  fs.unlinkSync(path.join(wt(id, "_integration"), "junk.txt"));
+  const out = ok(["finish", "--swarm", id, "--no-pr", "--force"]);
+  assert.match(out, new RegExp(`swarm/${id}/integration`));
+  assert.equal(meta(id).status, "done"); assert.equal(meta(id).pr, null);
+  assert.equal(ghLogRows().length, 0);
+});
+
+test("finish --title and gh failure", () => {
+  bareOrigin();
+  const id = start();
+  const r = swarm(["finish", "--swarm", id, "--title", "Custom title"], { FAKE_GH_FAIL: "1" });
+  assert.equal(r.status, 1); assert.match(r.stderr, /gh/); assert.match(r.stderr, /pushed/);
+  assert.equal(meta(id).status, "live", "not done until the PR exists");
+  const out = ok(["finish", "--swarm", id, "--title", "Custom title"]);
+  assert.match(out, /pull\/7/);
+  const call = ghLogRows().filter((c) => c.args[1] === "create").pop();
+  assert.equal(call.args[call.args.indexOf("--title") + 1], "Custom title");
+});
+
+test("open-all gives every live member without a pane a tab", () => {
+  const id = start();
+  const appLog = path.join(tmp, "app.log"); fs.writeFileSync(appLog, "");
+  fs.writeFileSync(state, JSON.stringify({ terminals: [
+    { address: "t2", name: "w1", labels: { swarm: id, "swarm.name": "w1", "swarm.role": "worker" }, state: "live", status: { state: "idle" } },
+    { address: "t3", name: "w2", labels: { swarm: id, "swarm.name": "w2", "swarm.role": "worker" }, state: "live", status: { state: "working" } },
+  ] }));
+  const FAKE_APP = path.join(here, "..", "fixtures", "fake-herdr-app.cjs");
+  const out = ok(["open-all", "--swarm", id], { SWARM_HERDR_APP: FAKE_APP, FAKE_APP_LOG: appLog, FAKE_APP_LS_READY: "1", FAKE_APP_KEPT: "t3" });
+  const calls = fs.readFileSync(appLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const kept = calls.filter((c) => c[0] === "do" && c[1] === "terminal.keep").map((c) => JSON.parse(c[2]).terminal);
+  assert.deepEqual(kept, ["t2"]);
+  assert.match(out, /1 opened/);
+});
+
+test("archive removes the swarm's worktrees and tolerates a deleted folder", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]); ok(["add", "w2", "--swarm", id, "--", "Do y"]);
+  fs.rmSync(wt(id, "w2"), { recursive: true, force: true });
+  ok(["done", "--swarm", id]);
+  ok(["archive", id]);
+  const list = worktrees(repo);
+  assert.ok(!list.some((w) => w.includes(`/${id}/wt/`)), JSON.stringify(list));
+  assert.ok(!fs.existsSync(path.join(home, id, "wt")));
+  assert.equal(git(repo, "rev-parse", "--verify", "--quiet", `refs/heads/swarm/${id}/w1`).length, 40, "branches are kept");
+  assert.equal(meta(id).archived, true);
+});
+
+test("integrator role and pipeline template exist; protocols explain branches and the loop", () => {
+  const roles = JSON.parse(ok(["config", "--json"]));
+  const integ = roles.find((r) => r.name === "integrator");
+  assert.ok(integ); assert.equal(integ.reports_to, "coordinator"); assert.match(integ.prompt, /swarm merge/);
+  const tp = JSON.parse(ok(["templates", "--json"])).find((t) => t.name === "pipeline");
+  assert.deepEqual(tp.roster, [{ role: "worker", count: 2 }, { role: "integrator", count: 1 }]);
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  const tpl = lastRun().template.content;
+  assert.match(tpl, new RegExp(`swarm/${id}/w1`)); assert.match(tpl, /git add -A && git commit/); assert.match(tpl, /never merge/i);
+  const coord = ok(["protocol", "coordinator"]);
+  assert.match(coord, /swarm merge <name>/); assert.match(coord, /swarm finish/); assert.match(coord, /CONFLICT/); assert.match(coord, /not finished until/i);
+  const plain = ok(["protocol", "worker"]);
+  assert.doesNotMatch(plain, /your own git worktree/);
+});
+
+function setLive(id, names) {
+  fs.writeFileSync(state, JSON.stringify({ terminals: names.map((n, i) => ({ address: `t${i + 2}`, name: n, labels: { swarm: id, "swarm.name": n, "swarm.role": "worker" }, state: "live", status: { state: "idle" } })) }));
+}

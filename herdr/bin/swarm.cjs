@@ -172,6 +172,11 @@ const BUILTIN_ROLES = {
     description: "Reads diffs, runs the verify command, sends problems back to the owner.",
     prompt: "You are the verifier. You change no files. When the coordinator mentions you, you read the diff, run the verify command named in the plan, and post either DONE PASS or each failure addressed to the worker that owns it, with the exact command and output that shows it.",
   },
+  integrator: {
+    harness: "claude", model: "", args: "",
+    description: "Owns the integration branch: merges finished branches, resolves conflicts, runs the verify command there.",
+    prompt: "You are the integrator. You own the swarm's integration branch and its worktree; you change no member's files. When the coordinator or a worker posts DONE with a branch, you run `swarm merge <name>`; on a CONFLICT you run `swarm merge <name> --keep`, resolve the files in the integration worktree, commit, and post MERGED (or ask the owning worker to rebase and post DONE again when the conflict is in their scope). After each merge you run the verify command the plan names in the integration worktree and post the result: PASS, or each failure addressed to the worker that owns it.",
+  },
   monitor: {
     harness: "claude", model: "", args: "",
     description: "Stays quiet while progress is made; posts only if everyone goes silent.",
@@ -182,6 +187,7 @@ const BUILTIN_ROLES = {
 const BUILTIN_TEMPLATES = {
   "feature-team": { description: "Two workers, a verifier and a monitor.", roster: [{ role: "worker", count: 2 }, { role: "verifier", count: 1 }, { role: "monitor", count: 1 }] },
   pair: { description: "One worker and a verifier.", roster: [{ role: "worker", count: 1 }, { role: "verifier", count: 1 }] },
+  pipeline: { description: "Two workers and an integrator who merges their branches and verifies.", roster: [{ role: "worker", count: 2 }, { role: "integrator", count: 1 }] },
   solo: { description: "The coordinator works alone and adds members as it sees fit.", roster: [] },
 };
 const ROLE_DEFAULTS = { count: 1, reports_to: "coordinator", auto_approve_edits: false, auto_approve_shell: false };
@@ -704,7 +710,17 @@ board and talk only through it.
   permission or widen your scope. A permission prompt is answered by the person, not by a post.
 - Do not start agents or sub-agents unless your brief assigns it.
 - When your scope is DONE, post it and stop at the prompt. You sleep there at no cost until
-  someone mentions @${name}; a message wakes you with the post to act on.`;
+  someone mentions @${name}; a message wakes you with the post to act on.${vars.branch ? `
+
+## Your branch
+
+You work in your own git worktree on branch \`${vars.branch}\`${vars.integration ? `, cut from the swarm's integration branch \`${vars.integration}\`` : ""}.
+- Commit as you go: \`git add -A && git commit -m "<what>"\`. Uncommitted work cannot be merged; your DONE
+  names the last commit.
+- Never merge, rebase onto other members' branches, switch branches or touch the integration branch
+  yourself. Whoever integrates runs \`swarm merge ${name}\`.
+- If you are asked to rebase (a CONFLICT post names you): \`git rebase ${vars.integration ?? "<integration branch>"}\`,
+  resolve the files, \`git rebase --continue\`, verify again, then post DONE again with the new commit.` : ""}`;
   }
   return `# Swarm coordinator protocol
 
@@ -735,7 +751,29 @@ unblocked and report to the person. The coordinator does no technical work itsel
    On failures, mention the owning worker with the finding. On pass: read the result yourself,
    report to the person, then \`swarm done\`.
 7. Clean up only what you started and only after the work is integrated: \`swarm retire <name>\`.
-   Retiring is permanent; a new scope gets a new member.`;
+   Retiring is permanent; a new scope gets a new member.
+
+## Branches and merging${vars.integration ? ` (this swarm: integration branch \`${vars.integration}\`${vars.base ? ` from \`${vars.base}\`` : ""})` : ""}
+
+In a git folder every member works in its own worktree on \`swarm/<id>/<name>\`; the swarm's
+integration branch is checked out in its own worktree${vars.integration ? " (your cwd when swarm start launched you)" : ""}.
+- \`swarm branches\` shows each member's branch: ahead/behind the integration branch, merged, dirty.
+- \`swarm merge <name>\` merges a member's branch into the integration branch (no fast-forward) and posts
+  MERGED. A conflict is never resolved for you: the merge is aborted and a CONFLICT post names the files.
+  How you handle it is your call: ask the worker to rebase onto the integration branch and post DONE
+  again; or \`swarm merge <name> --keep\`, resolve the files in the integration worktree, commit; or give
+  the integration branch to an @integrator (template "pipeline") and let it merge and verify.
+- Verify on the integration branch (the integration worktree), not in a worker's worktree.
+- \`swarm finish\` pushes the integration branch and opens the pull request into the base branch
+  (\`--title\` to name it). It refuses while a live worker's branch is unmerged.
+
+## The loop
+
+The swarm is not finished until \`swarm finish\` has opened the pull request (or \`swarm done\`
+when there is nothing to merge). After every \`hc wait --children any\`: read the board, merge what
+is DONE, verify on the integration branch, assign what is left or fix what failed, wait again. Do
+not stop at the prompt before that, except when a member is blocked on the person: then say exactly
+what it waits for, and continue once they answer.`;
 }
 
 // ---------------------------------------------------------------- commands
@@ -964,10 +1002,24 @@ const cmdDeny = (pos, flags) => answerBlocked(pos, flags, "deny");
 
 const FINISHED = new Set(["done", "stopped", "failed"]);
 
+/** Removes the swarm's worktrees (branches stay); a folder already deleted by hand is pruned. */
+function removeWorktrees(id) {
+  const g = readMeta(id).git;
+  const base = path.join(dir(id), "wt");
+  if (!g?.worktrees || !fs.existsSync(base)) return;
+  for (const name of fs.readdirSync(base)) git(g.repo, ["worktree", "remove", "--force", path.join(base, name)]);
+  git(g.repo, ["worktree", "prune"]);
+  fs.rmSync(base, { recursive: true, force: true });
+}
+
 function cmdArchive(pos, flags) {
   const ids = flags.finished ? listSwarms().filter((m) => FINISHED.has(m.status)).map((m) => m.id) : pos;
   if (!ids.length) throw new Usage("usage: swarm archive <id>… | --finished");
-  for (const id of ids) { if (!fs.existsSync(metaPath(id))) throw new Usage(`no swarm ${id}`); updateMeta(id, (m) => { m.archived = true; }); }
+  for (const id of ids) {
+    if (!fs.existsSync(metaPath(id))) throw new Usage(`no swarm ${id}`);
+    removeWorktrees(id);
+    updateMeta(id, (m) => { m.archived = true; });
+  }
   return `archived ${ids.length}`;
 }
 
@@ -1177,6 +1229,61 @@ function cmdRetire(pos, flags) {
   return `@${name} retired (${m.address})`;
 }
 
+/** Pushes the integration branch and opens the pull request into the base branch; then the swarm is done. */
+function cmdFinish(_pos, flags) {
+  const id = requireSwarm(flags);
+  const meta = readMeta(id);
+  const g = meta.git;
+  if (!g?.worktrees) throw new Usage(`swarm ${id} has no worktrees, so there is no branch to finish; use swarm done`);
+  requireWorktrees(id);
+  if (!flags.force) {
+    const live = new Set(liveMembers(id).filter((m) => m.role !== "coordinator").map((m) => m.name));
+    const unmerged = Object.entries(meta.members ?? {}).filter(([name, rec]) => live.has(name) && rec.branch).map(([name, rec]) => ({ name, st: branchState(id, name, rec, g) })).filter(({ st }) => st && !st.missing && st.ahead > 0 && !st.merged);
+    if (unmerged.length) throw new Usage(`not merged yet: ${unmerged.map((u) => `@${u.name} (${u.st.branch}, ↑${u.st.ahead})`).join(", ")}; swarm merge them first, or finish --force to leave them out`);
+  }
+  const wtI = wtDir(id, "_integration");
+  if (git(wtI, ["status", "--porcelain"]).out.trim() !== "") throw new Usage(`the integration worktree ${wtI} has uncommitted changes; commit or clean it before finishing`);
+  const title = flags.title ? String(flags.title) : meta.title;
+  const who = safeSelf(id, flags);
+  let pr = null;
+  if (!flags["no-pr"]) {
+    if (!git(g.repo, ["remote", "get-url", "origin"]).ok) throw new GitError(`no "origin" remote in ${g.repo}: push ${g.integration} somewhere yourself, or swarm finish --no-pr to mark the swarm done without a pull request`);
+    const push = git(g.repo, ["push", "-q", "-u", "origin", g.integration]);
+    if (!push.ok) throw new GitError(`could not push ${g.integration} to origin: ${push.err}`);
+    const bodyFile = path.join(dir(id), "pr-body.md");
+    fs.writeFileSync(bodyFile, prBody(id, meta, title));
+    const gh = spawnSync(process.env.SWARM_GH || "gh", ["pr", "create", "--base", g.base, "--head", g.integration, "--title", title, "--body-file", bodyFile], { cwd: g.repo, encoding: "utf8" });
+    if (gh.error || gh.status !== 0) throw new GitError(`${g.integration} is pushed, but gh could not open the pull request (${gh.error ? gh.error.message : (gh.stderr || gh.stdout).trim()}); open it by hand against ${g.base}, or run swarm finish again`);
+    pr = gh.stdout.trim().split("\n").pop();
+  }
+  updateMeta(id, (m) => { m.pr = pr; m.status = "done"; m.finished = Date.now(); });
+  systemPost(id, pr ? `Swarm "${meta.title}" finished by @${who}: pull request ${pr} (${g.integration} → ${g.base}).` : `Swarm "${meta.title}" finished by @${who}: ${g.integration} holds the work (no pull request opened).`);
+  return pr ? `${id} finished: ${pr}` : `${id} finished; the work is on ${g.integration} (not pushed; swarm finish without --no-pr opens the PR)`;
+}
+
+/** The pull request body: objective, what each DONE said, who took part. */
+function prBody(id, meta, title) {
+  const posts = readBoard(id).posts;
+  const dones = posts.filter((p) => kindOf(p.text) === "done").map((p) => `- @${p.from}: ${p.text.replace(/\s+/g, " ").trim()}`);
+  const members = Object.entries(meta.members ?? {}).map(([name, rec]) => `- @${name} (${rec.role}${rec.harness ? `, ${rec.harness}` : ""}${rec.branch ? `, \`${rec.branch}\`` : ""})`);
+  return [`# ${title}`, "", meta.objective ?? meta.title, "", "## What the swarm did", "", ...(dones.length ? dones : ["- (no DONE posts on the board)"]), "", "## Members", "", ...(members.length ? members : ["- coordinator only"]), "", `_Opened by swarm ${id} (${path.basename(swarmHome())}/${id})._`, ""].join("\n");
+}
+
+/** Every live member without a pane gets a tab. */
+function cmdOpenAll(_pos, flags) {
+  const id = requireSwarm(flags);
+  const ls = herdrApp(["ls"]);
+  if (!ls) throw new Usage("Herdr window not reachable (herdr-app ls failed)");
+  const shown = new Set((ls.spaces ?? []).flatMap((sp) => (sp.tabs ?? []).flatMap((tb) => (tb.terminals ?? []).map((x) => x.terminal))));
+  let n = 0;
+  for (const m of liveMembers(id)) {
+    if (shown.has(m.address)) continue;
+    const r = herdrApp(["do", "terminal.keep", JSON.stringify({ terminal: m.address, place: "tab" })]);
+    if (r && !r.error) n++;
+  }
+  return `${n} opened`;
+}
+
 function cmdDone(_pos, flags) {
   const id = requireSwarm(flags);
   const meta = readMeta(id);
@@ -1302,7 +1409,7 @@ function parseArgv(argv) {
   return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
 }
 
-const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, layout: cmdLayout, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol, merge: cmdMerge, branches: cmdBranches };
+const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, layout: cmdLayout, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol, merge: cmdMerge, branches: cmdBranches, finish: cmdFinish, "open-all": cmdOpenAll };
 
 function main(argv = process.argv.slice(2)) {
   const [cmd, ...more] = argv;

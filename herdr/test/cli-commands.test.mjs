@@ -233,7 +233,7 @@ test("an undelivered brief is recorded as undelivered", () => {
 
 test("config lists built-ins, set/reset/rm roles, rejects unknown harness", () => {
   const list = JSON.parse(swarm(["config", "--json"]).stdout);
-  assert.deepEqual(list.map((r) => [r.name, r.harness, r.source]), [["coordinator", "claude", "default"], ["worker", "claude", "default"], ["verifier", "claude", "default"], ["monitor", "claude", "default"]]);
+  assert.deepEqual(list.map((r) => [r.name, r.harness, r.source]), [["coordinator", "claude", "default"], ["worker", "claude", "default"], ["verifier", "claude", "default"], ["integrator", "claude", "default"], ["monitor", "claude", "default"]]);
   const set = swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "codex", model: "gpt-5.4", prompt: "Codex worker prompt." })]);
   assert.equal(set.status, 0, set.stderr);
   const file = fs.readFileSync(path.join(tmp, "cfg", "roles", "worker.md"), "utf8");
@@ -581,9 +581,9 @@ test("prompt variables are substituted at launch", () => {
 
 test("templates: built-ins, set, rm", () => {
   const list = JSON.parse(swarm(["templates", "--json"]).stdout);
-  assert.deepEqual(list.map((t) => t.name), ["feature-team", "pair", "solo"]);
+  assert.deepEqual(list.map((t) => t.name), ["feature-team", "pair", "pipeline", "solo"]);
   assert.deepEqual(list[0].roster, [{ role: "worker", count: 2 }, { role: "verifier", count: 1 }, { role: "monitor", count: 1 }]);
-  assert.equal(list[2].roster.length, 0);
+  assert.equal(list.find((t) => t.name === "solo").roster.length, 0);
   assert.equal(swarm(["templates", "set", "docs-sweep", "--json", JSON.stringify({ description: "one writer", roster: [{ role: "worker", count: 1 }] })]).status, 0);
   assert.ok(JSON.parse(swarm(["templates", "--json"]).stdout).some((t) => t.name === "docs-sweep" && t.source === "custom"));
   assert.equal(swarm(["templates", "set", "bad", "--json", JSON.stringify({ roster: [{ role: "ghost", count: 1 }] })]).status, 2);

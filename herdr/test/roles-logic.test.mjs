@@ -21,7 +21,7 @@ test("role file without frontmatter is all prompt", () => {
 });
 
 test("built-in roles and harnesses", () => {
-  assert.deepEqual(Object.keys(BUILTIN_ROLES).sort(), ["coordinator", "monitor", "verifier", "worker"]);
+  assert.deepEqual(Object.keys(BUILTIN_ROLES).sort(), ["coordinator", "integrator", "monitor", "verifier", "worker"]);
   for (const r of Object.values(BUILTIN_ROLES)) { assert.equal(r.harness, "claude"); assert.ok(r.prompt.length > 40); }
   assert.deepEqual(Object.keys(BUILTIN_HARNESSES).sort(), ["claude", "codex", "cursor-agent", "goose", "opencode", "pi"]);
 });
