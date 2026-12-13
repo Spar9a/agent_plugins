@@ -257,7 +257,7 @@ function requireSwarm(flags) {
 
 function toMember(t) {
   const l = t.labels ?? {};
-  return { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, address: t.address, status: statusWord(t) ?? null, since: t.status_ms ?? null, live: true };
+  return { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, harness: l["swarm.harness"] ?? null, address: t.address, status: statusWord(t) ?? null, since: t.status_ms ?? null, live: true };
 }
 
 /** `hc ls` is a summary without labels; `hc get` has labels and the status object. */
@@ -690,7 +690,7 @@ function cmdRetire(pos, flags) {
   hc(["kill", m.address]);
   hc(["rm", m.address]);
   const meta = readMeta(id);
-  meta.retired = [...(meta.retired ?? []), { name: m.name, address: m.address, role: m.role, model: m.model, at: Date.now(), reason: flags.reason ? String(flags.reason) : null }];
+  meta.retired = [...(meta.retired ?? []), { name: m.name, address: m.address, role: m.role, model: m.model, harness: m.harness, at: Date.now(), reason: flags.reason ? String(flags.reason) : null }];
   writeMeta(id, meta);
   systemPost(id, `@${name} retired${flags.reason ? ` (${flags.reason})` : ""}.`);
   return `@${name} retired (${m.address})`;

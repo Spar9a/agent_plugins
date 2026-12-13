@@ -66,3 +66,20 @@ test("firstNew", () => {
   assert.equal(firstNew(posts, 0), 0);
   assert.equal(firstNew([], 0), -1);
 });
+
+test("roleRows joins roles with harness install state", async () => {
+  const { roleRows } = await import("../mods/swarm/logic.js");
+  const rows = roleRows(
+    [{ name: "coordinator", harness: "claude", model: "", source: "default" }, { name: "worker", harness: "codex", model: "gpt-5.4", source: "custom" }, { name: "x", harness: "ghost", model: "", source: "custom" }],
+    [{ name: "claude", installed: true }, { name: "codex", installed: false }],
+  );
+  assert.deepEqual(rows.map((r) => [r.name, r.installed, r.known]), [["coordinator", true, true], ["worker", false, true], ["x", false, false]]);
+});
+
+test("groupMembers carries the harness label", async () => {
+  const { groupMembers } = await import("../mods/swarm/logic.js");
+  const g = groupMembers([{ address: "t2", labels: { swarm: "s", "swarm.name": "p", "swarm.role": "worker", "swarm.harness": "codex" }, status: "idle" }], [], "s");
+  assert.equal(g.standing_by[0].harness, "codex");
+  const h = groupMembers([{ address: "t3", labels: { swarm: "s", "swarm.name": "q", "swarm.role": "worker" }, status: "idle" }], [], "s");
+  assert.equal(h.standing_by[0].harness, null);
+});

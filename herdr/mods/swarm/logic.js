@@ -44,13 +44,13 @@ export function groupMembers(terminals, retired, id) {
     const l = t.labels ?? {};
     if (l.swarm !== id || !l["swarm.name"]) continue;
     const status = statusWord(t);
-    const m = { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, address: t.address, status, since: t.status_ms ?? null, live: true };
+    const m = { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, harness: l["swarm.harness"] ?? null, address: t.address, status, since: t.status_ms ?? null, live: true };
     groups[memberState(status, true)].push(m);
   }
   const liveNames = new Set([...groups.active, ...groups.needs_you, ...groups.standing_by].map((m) => m.name));
   for (const r of retired ?? []) {
     if (liveNames.has(r.name)) continue;
-    groups.retired.push({ name: r.name, role: r.role ?? "worker", model: r.model ?? null, address: r.address ?? null, status: null, since: r.at ?? null, live: false });
+    groups.retired.push({ name: r.name, role: r.role ?? "worker", model: r.model ?? null, harness: r.harness ?? null, address: r.address ?? null, status: null, since: r.at ?? null, live: false });
   }
   return groups;
 }
@@ -94,4 +94,13 @@ export function splitMentions(text) {
 /** Index of the first post newer than seenSeq, or -1. */
 export function firstNew(posts, seenSeq) {
   return (posts ?? []).findIndex((p) => p.seq > seenSeq);
+}
+
+/** Config rows: each role with whether its harness is known and installed. */
+export function roleRows(roles, harnesses) {
+  const byName = new Map((harnesses ?? []).map((h) => [h.name, h]));
+  return (roles ?? []).map((r) => {
+    const h = byName.get(r.harness);
+    return { ...r, known: Boolean(h), installed: Boolean(h?.installed) };
+  });
 }

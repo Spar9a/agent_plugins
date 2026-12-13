@@ -4,10 +4,10 @@
 // Props: { swarm?: id } for a pane or tab; { view: "menu", member, swarm } for the popup.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { terminals, panes, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
+import { terminals, panes, focused, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
-import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew } from "./logic.js";
+import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows } from "./logic.js";
 
 const KIND_COLOR = { done: "done", blocked: "blocked", question: "blocked", contract: "working", need: "working" };
 const GROUPS = [["active", "Active"], ["needs_you", "Needs you"], ["standing_by", "Standing by"], ["retired", "Retired"]];
@@ -29,17 +29,32 @@ export default class Swarm extends View {
     this.now = Date.now();
     this.seenAtOpen = null;
     this.handle = cx.focus_handle();
+    this.config = { roles: [], harnesses: [], loaded: false, error: null };
+    this.configHome = `${home()}/.herdr/swarm`;
     if (props()?.view === "menu") return;
+    if (props()?.view === "role") { this.initRole(cx); return; }
     this.scroll = ScrollHandle.new();
+    this.startInput = InputState.new({ placeholder: "Describe the task for a new swarm…" });
+    this.startInput.on("submit", (_e, cx) => this.startSwarm(cx));
+    this.startInput.on("change", (_e, cx) => cx.notify());
+    this.starting = false;
     this.input = InputState.new({ placeholder: "Message the swarm… (@name to address, @all for everyone)" });
     this.input.on("submit", (_e, cx) => this.send(cx));
     this.input.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
     cx.spawn(async (cx) => { await this.reload(); cx.notify(); });
+    cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); });
     cx.spawn(async (cx) => {
       for (;;) {
         try { await watchFolder(this.root); } catch { await new Promise((r) => cx.timer.after(5000, r)); }
         await this.reload();
+        cx.notify();
+      }
+    });
+    cx.spawn(async (cx) => {
+      for (;;) {
+        try { await watchFolder(this.configHome); } catch { await new Promise((r) => cx.timer.after(10000, r)); }
+        await this.loadConfig();
         cx.notify();
       }
     });
@@ -128,6 +143,152 @@ export default class Swarm extends View {
     else run("terminal.peek", { terminal: m.address });
   }
 
+  // The roles and the harness table, as the CLI reports them.
+  async loadConfig() {
+    try {
+      const [r, h] = await Promise.all([this.cli(["config", "--json"]), this.cli(["harnesses", "--json"])]);
+      if (r.code !== 0 || h.code !== 0) { this.config.error = (r.stderr || h.stderr || "swarm config failed").trim(); return; }
+      this.config = { roles: JSON.parse(r.stdout), harnesses: JSON.parse(h.stdout), loaded: true, error: null };
+    } catch (e) {
+      this.config.error = String(e.message ?? e);
+    }
+  }
+
+  startSwarm(cx) {
+    const text = this.startInput.value().trim();
+    if (!text || this.starting) return;
+    this.starting = true;
+    const cwd = focused()?.cwd ?? home();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.cli(["start", text, "--cwd", cwd]);
+        if (r.code !== 0) notify({ title: "Swarm: could not start", body: (r.stderr || r.stdout).trim(), level: "error" });
+        else { this.startInput.set_value(""); this.current = null; this.tab = "board"; notify({ title: "Swarm started", body: r.stdout.split("\n")[1] ?? "", level: "success" }); }
+      } catch (e) {
+        notify({ title: "Swarm: could not start", body: String(e.message ?? e), level: "error" });
+      }
+      this.starting = false;
+      await this.reload();
+      cx.notify();
+    });
+  }
+
+  // ---------------------------------------------------------------- role editor (a dialog copy)
+
+  initRole(cx) {
+    const p = props() ?? {};
+    this.isNew = !p.role;
+    this.roleName = p.role ?? "";
+    this.nameInput = InputState.new({ placeholder: "role name (a-z, 0-9, -, _)", value: this.roleName });
+    this.modelInput = InputState.new({ placeholder: "model (empty: the harness default)" });
+    this.argsInput = InputState.new({ placeholder: "extra launch args" });
+    this.descInput = InputState.new({ placeholder: "one line: what this role does" });
+    this.promptArea = TextareaState.new({ placeholder: "The role prompt. The swarm protocol is appended automatically.", rows: 12 });
+    for (const st of [this.nameInput, this.modelInput, this.argsInput, this.descInput, this.promptArea]) st.on("change", (_e, cx) => cx.notify());
+    this.harness = "claude";
+    this.role = null;
+    this.busy = false;
+    this.confirmDelete = false;
+    cx.spawn(async (cx) => {
+      await this.loadConfig();
+      const r = this.config.roles.find((x) => x.name === this.roleName);
+      if (r) {
+        this.role = r;
+        this.harness = r.harness;
+        this.modelInput.set_value(r.model ?? "");
+        this.argsInput.set_value(r.args ?? "");
+        this.descInput.set_value(r.description ?? "");
+        this.promptArea.set_value(r.prompt ?? "");
+      }
+      cx.notify();
+      cx.timer.after(50, () => (this.isNew ? this.nameInput : this.promptArea).focus());
+    });
+  }
+
+  roleAction(cx, args, done) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.cli(args);
+        if (r.code !== 0) notify({ title: "Swarm config", body: (r.stderr || r.stdout).trim(), level: "error" });
+        else { notify({ title: "Swarm config", body: done, level: "success" }); closeOverlay(props().overlay); }
+      } catch (e) {
+        notify({ title: "Swarm config", body: String(e.message ?? e), level: "error" });
+      }
+      this.busy = false;
+      cx.notify();
+    });
+  }
+
+  roleView(t) {
+    const name = this.isNew ? this.nameInput.value().trim() : this.roleName;
+    const field = (label, el) => v_flex().gap(4).child(div().text_size(11).text_color(t.dim).child(label)).child(el);
+    const input = (st) => Input.new(st).h(30).px(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground);
+    const button = (id, text, kind, action) => h_flex().id(id).h(30).px(12).items_center().rounded(8).text_size(12.5).font_medium().cursor_pointer()
+      .border_1().border_color(kind === "primary" ? t.solid : t.input).bg(kind === "primary" ? t.solid : t.raised)
+      .text_color(kind === "primary" ? t.solid_foreground : kind === "danger" ? t.blocked : t.foreground)
+      .hover((s) => s.opacity(0.88)).on_click(action).child(text);
+    const chips = h_flex().flex_wrap().gap(6).children(this.config.harnesses.map((h) => {
+      const on = this.harness === h.name;
+      return this.chip(t, `h-${h.name}`, h.installed ? h.name : `${h.name} (not installed)`, on, (_e, cx) => { this.harness = h.name; cx.notify(); }, h.command);
+    }));
+    const save = () => {
+      const json = JSON.stringify({ harness: this.harness, model: this.modelInput.value().trim(), args: this.argsInput.value().trim(), description: this.descInput.value().trim(), prompt: this.promptArea.value() });
+      return (_e, cx) => this.roleAction(cx, ["config", "set", name, "--json", json], `${name} saved`);
+    };
+    return v_flex().id("role").track_focus(this.handle).w_full().min_h(0).p(18).gap(12).bg(t.popover).text_color(t.foreground)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
+      .child(h_flex().items_center()
+        .child(div().flex_1().text_size(15).font_semibold().child(this.isNew ? "New role" : `Role: ${this.roleName}`))
+        .when(Boolean(this.role), (el) => el.child(div().text_size(11).text_color(t.dim).child(this.role.source === "default" ? "built-in default" : "custom")))
+        .child(div().ml(10).text_size(11).text_color(t.dim).child("Esc")))
+      .when(this.isNew, (el) => el.child(field("Name", input(this.nameInput))))
+      .child(field("Harness", this.config.loaded ? chips : div().text_size(12).text_color(t.dim).child(this.config.error ?? "loading…")))
+      .child(h_flex().gap(10).child(div().flex_1().child(field("Model", input(this.modelInput)))).child(div().flex_1().child(field("Args", input(this.argsInput)))))
+      .child(field("Description", input(this.descInput)))
+      .child(field("Prompt", Textarea.new(this.promptArea).w_full().min_h(160).p(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground)))
+      .child(h_flex().pt(4).gap(8).items_center()
+        .when(this.role?.source === "custom" && this.config.roles.some((r) => r.name === this.roleName) && !this.isNew, (el) => el.child(
+          ["coordinator", "worker", "verifier", "monitor"].includes(this.roleName)
+            ? button("reset", "Reset to default", "danger", (_e, cx) => this.roleAction(cx, ["config", "reset", this.roleName], `${this.roleName} is back to the default`))
+            : button("delete", this.confirmDelete ? "Confirm delete" : "Delete role", "danger", (_e, cx) => { if (!this.confirmDelete) { this.confirmDelete = true; cx.notify(); return; } this.roleAction(cx, ["config", "rm", this.roleName], `${this.roleName} removed`); })))
+        .child(div().flex_1())
+        .when(this.busy, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.working).spin(900)))
+        .child(button("cancel", "Cancel", "plain", () => closeOverlay(props().overlay)))
+        .child(button("save", "Save", "primary", save())));
+  }
+
+  configView(t, meta) {
+    const rows = roleRows(this.config.roles, this.config.harnesses);
+    const openRole = (role) => openOverlay({ mod: "swarm", kind: "dialog", width: 600, height: 640, props: { view: "role", role, swarm: meta?.id ?? null } });
+    const start = h_flex().flex_none().px(10).pt(10).pb(6).gap(6).items_center()
+      .child(Input.new(this.startInput).flex_1().h(30).px(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground))
+      .child(this.starting
+        ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
+        : div().id("start").flex_none().h(30).px(10).rounded(8).bg(this.startInput.value().trim() ? t.solid : t.raised).text_color(this.startInput.value().trim() ? t.solid_foreground : t.dim).text_size(12).font_medium().flex().items_center().cursor_pointer()
+          .hover((s) => s.opacity(0.9)).on_click((_e, cx) => this.startSwarm(cx)).child("Start swarm"));
+    const hint = div().px(10).pb(6).text_size(10.5).text_color(t.dim).child(`Starts the coordinator role in its own tab, in the folder of the focused terminal. Roles below decide each member's harness, model and prompt.`);
+    const row = (r) => h_flex().id(`role-${r.name}`).px(10).h(30).gap(8).flex_none().rounded(8).items_center().cursor_pointer()
+      .hover((s) => s.bg(t.hover)).on_click(() => openRole(r.name))
+      .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(r.name))
+      .child(this.pill(t, r.harness, !r.known ? t.blocked : r.installed ? t.accent : t.working))
+      .when(Boolean(r.model), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(r.model)))
+      .when(!r.installed, (el) => el.child(div().text_size(10.5).text_color(r.known ? t.working : t.blocked).child(r.known ? "not installed" : "unknown harness")))
+      .child(div().flex_1())
+      .child(div().text_size(10.5).text_color(t.dim).child(r.source === "default" ? "default" : "custom"));
+    const add = h_flex().id("role-add").px(10).h(28).gap(8).flex_none().rounded(8).items_center().cursor_pointer().text_size(12).text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => openRole(null)).child("+ Add role");
+    return v_flex().flex_1().min_h(0)
+      .child(start).child(hint)
+      .child(div().px(10).pt(6).pb(4).text_size(11).font_medium().text_color(t.dim).child("Roles"))
+      .child(v_flex().id("roles").flex_1().min_h(0).px(4).pb(6).overflow_y_scrollbar()
+        .when(!this.config.loaded, (el) => el.child(div().px(10).text_size(12).text_color(this.config.error ? t.blocked : t.dim).child(this.config.error ?? "loading…")))
+        .children(rows.map(row))
+        .when(this.config.loaded, (el) => el.child(add)))
+      .child(div().px(10).py(6).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim).child("Files: ~/.herdr/swarm/roles/<role>.md · harness table: swarm harnesses"));
+  }
+
   // ---------------------------------------------------------------- pieces
 
   pill(t, text, color) {
@@ -211,6 +372,7 @@ export default class Swarm extends View {
       .child(this.dot(t, m.name))
       .child(div().text_size(12.5).font_medium().text_color(m.live ? t.foreground : t.dim).child(`@${m.name}`))
       .when(m.role !== "worker", (el) => el.child(this.pill(t, m.role, m.role === "coordinator" ? t.accent : t.muted)))
+      .when(Boolean(m.harness), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(m.harness)))
       .when(Boolean(m.model), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(m.model)))
       .child(div().flex_1())
       .when(m.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
@@ -245,7 +407,7 @@ export default class Swarm extends View {
     const tab = (id, label) => div().id(`tab-${id}`).px(9).h(22).rounded(6).flex().items_center().text_size(11.5).cursor_pointer()
       .bg(this.tab === id ? t.raised : t.chrome + "00").text_color(this.tab === id ? t.foreground : t.muted)
       .hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => { this.tab = id; localStorage.setItem("swarm.tab", id); if (id === "board") { this.seenAtOpen = this.seen(); this.toEnd(); } cx.notify(); })
+      .on_click((_e, cx) => { this.tab = id; localStorage.setItem("swarm.tab", id); if (id === "board") { this.seenAtOpen = this.seen(); this.toEnd(); } if (id === "config") cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); }); cx.notify(); })
       .child(label);
     const arrow = (id, glyph, delta) => div().id(id).px(3).rounded(4).text_size(13).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => { const n = this.swarms.length; this.pick(this.swarms[(idx + delta + n) % n].id); cx.spawn(async (cx) => { await this.reload(); cx.notify(); }); })
@@ -256,13 +418,13 @@ export default class Swarm extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(meta.title || meta.id).tooltip(meta.id))
         .when(this.swarms.length > 1, (el) => el.child(h_flex().gap(2).items_center().child(arrow("prev", "‹", -1)).child(div().text_size(10.5).text_color(t.dim).child(`${idx + 1}/${this.swarms.length}`)).child(arrow("next", "›", 1)))))
       .child(h_flex().gap(8).items_center()
-        .child(h_flex().gap(2).child(tab("board", "Board")).child(tab("members", "Members")))
+        .child(h_flex().gap(2).child(tab("board", "Board")).child(tab("members", "Members")).child(tab("config", "Config")))
         .child(div().flex_1())
         .child(div().text_size(10.5).text_color(meta.status === "done" ? t.done : t.dim).truncate().child(meta.status === "done" ? "done" : counts || "no members")));
   }
 
   empty(t) {
-    return v_flex().size_full().items_center().justify_center().gap(8).p(20).bg(t.surface).text_color(t.foreground)
+    return v_flex().w_full().items_center().justify_center().gap(8).p(20).bg(t.surface).text_color(t.foreground)
       .child(svg("mods/swarm/icon.svg").size(28).text_color(t.dim))
       .child(div().text_size(13).font_semibold().child("No swarm yet"))
       .child(div().text_size(12).text_color(t.muted).text_center().child("In a Claude Code session inside Herdr, type /swarm <task>."))
@@ -287,6 +449,7 @@ export default class Swarm extends View {
   render(cx) {
     const t = theme();
     if (props()?.view === "menu") return this.menu(t);
+    if (props()?.view === "role") return this.roleView(t);
     const meta = this.swarms.find((m) => m.id === this.current);
     // A "Message" pick in the popup lands in this copy's compose field.
     const compose = shared("swarm.compose");
@@ -303,10 +466,10 @@ export default class Swarm extends View {
       this.retire(cx, meta.id, retire.name);
     }
     const root = v_flex().id("root").size_full().min_h(0).bg(t.surface).text_color(t.foreground);
-    if (!meta) return root.child(this.empty(t));
+    if (!meta) return root.child(v_flex().flex_1().min_h(0).child(div().flex_none().child(this.empty(t))).child(this.configView(t, null)));
     const groups = groupMembers(terminals(), meta.retired ?? [], meta.id);
     return root
       .child(this.header(t, meta, groups))
-      .child(this.tab === "members" ? this.membersView(t, meta, groups) : this.boardView(t, meta, groups));
+      .child(this.tab === "members" ? this.membersView(t, meta, groups) : this.tab === "config" ? this.configView(t, meta) : this.boardView(t, meta, groups));
   }
 }
