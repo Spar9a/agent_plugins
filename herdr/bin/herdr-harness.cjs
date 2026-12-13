@@ -578,6 +578,51 @@ function cmdRename(pos) {
   return `renamed ${from} → ${to}; ${n} link${n === 1 ? "" : "s"} rewritten`;
 }
 
+// ---------------------------------------------------------------- exec
+
+/** Finds an executable on PATH (execve does not search it). */
+function findOnPath(bin) {
+  if (path.isAbsolute(bin)) return fs.existsSync(bin) ? bin : null;
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    const f = path.join(dir, bin);
+    try { fs.accessSync(f, fs.constants.X_OK); if (fs.statSync(f).isFile()) return f; } catch { /* next */ }
+  }
+  return null;
+}
+
+/** The key's value: from the environment, or the keychain. Never logged. */
+function resolveSecret(ref) {
+  if (ref.secret === "env") {
+    const v = process.env[ref.name];
+    if (v == null || v === "") throw new Failure(`${ref.name} is not set in this environment; export it (Herdr's agents inherit herdr-core's environment) or switch the key source to keychain`);
+    return v;
+  }
+  const cmd = process.env.HARNESS_KEYCHAIN_CMD
+    ? process.env.HARNESS_KEYCHAIN_CMD.split(" ")
+    : process.platform === "darwin" ? ["security"] : ["secret-tool"];
+  const args = process.platform === "darwin" || process.env.HARNESS_KEYCHAIN_CMD ? ["find-generic-password", "-s", ref.item, "-w"] : ["lookup", "service", ref.item];
+  const r = spawnSync(cmd[0], [...cmd.slice(1), ...args], { encoding: "utf8" });
+  if (r.error || r.status !== 0 || !r.stdout.trim()) throw new Failure(`keychain item ${ref.item} not found or access denied (${r.error ? r.error.message : `exit ${r.status}`}); add it with: security add-generic-password -s '${ref.item}' -a herdr -w; or switch the key source to { from = "env", name = "VAR" }`);
+  return r.stdout.replace(/\r?\n$/, "");
+}
+
+/** Resolves the key, exports the environment, labels the terminal and replaces this process with the base binary. */
+function cmdExec(pos, flags) {
+  const name = pos[0];
+  if (!name) throw new Usage("usage: herdr-harness exec <name> [-- flags for the base harness]");
+  const h = loadHarness(name);
+  const plan = launchPlan(h, flags.rest ?? []);
+  const bin = findOnPath(plan.binary);
+  if (!bin) throw new Failure(`base harness ${plan.binary} is not installed (not on PATH); harness "${name}" cannot start`);
+  const env = { ...process.env };
+  for (const [k, v] of Object.entries(plan.env)) env[k] = v && typeof v === "object" ? resolveSecret(v) : v;
+  if (process.env.HC_TERMINAL_ID) hc(["label", process.env.HC_TERMINAL_ID, `harness=${name}`, `harness.rev=${h.meta.updated ?? ""}`]);
+  if (typeof process.execve === "function") { process.execve(bin, [bin, ...plan.args], env); return null; }
+  const r = spawnSync(bin, plan.args, { stdio: "inherit", env });
+  process.exit(r.status ?? 1);
+}
+
 // ---------------------------------------------------------------- argv and main
 
 const VALUE_FLAGS = new Set(["to", "as"]);
@@ -615,7 +660,7 @@ const HELP = `herdr-harness — virtual harnesses: a base harness (claude, codex
 Files: ${harnessesHome()}/<name>.toml (HERDR_HARNESSES_HOME overrides). Keys are never stored:
 api_key = { from = "env", name = "VAR" } | { from = "keychain", item = "service" } | { from = "none" }.`;
 
-const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, help: () => HELP };
+const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, exec: cmdExec, help: () => HELP };
 
 function main(argv = process.argv.slice(2)) {
   const { pos, flags } = parseArgv(argv);

@@ -215,3 +215,76 @@ test("rename moves the file, rewrites links and the programs entry", () => {
   assert.equal(run(["rename", "claude-q2", "claude"]).status, 2);
   set(); assert.equal(run(["rename", "claude-q2", "claude-qwen"]).status, 2, "target exists");
 });
+
+// ---------------------------------------------------------------- exec
+
+const FAKE_SECURITY = path.join(here, "..", "fixtures", "fake-security.cjs");
+const FAKE_AGENT = path.join(here, "..", "fixtures", "fake-agent.sh");
+function fakeBin(...names) {
+  const bin = path.join(tmp, "bin"); fs.mkdirSync(bin, { recursive: true });
+  for (const n of names) if (!fs.existsSync(path.join(bin, n))) fs.symlinkSync(FAKE_AGENT, path.join(bin, n));
+  return bin;
+}
+const execEnv = (extra = {}) => ({ PATH: `${fakeBin("claude", "codex")}:${process.env.PATH}`, HARNESS_WHICH: "", HARNESS_KEYCHAIN_CMD: `${process.execPath} ${FAKE_SECURITY}`, ...extra });
+
+test("exec resolves an env key, exports the adapter env and runs the base binary with the caller's flags", () => {
+  set();
+  const r = run(["exec", "claude-qwen", "--", "--model", "x y"], execEnv({ LITELLM_KEY: "sekrit" }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^ANTHROPIC_AUTH_TOKEN=sekrit$/m);
+  assert.match(r.stdout, /^ANTHROPIC_BASE_URL=http:\/\/localhost:4000$/m);
+  assert.match(r.stdout, /^ANTHROPIC_MODEL=qwen3-coder-480b$/m);
+  assert.match(r.stdout, /^ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen3-coder-30b$/m);
+  assert.match(r.stdout, /^API_TIMEOUT_MS=600000$/m);
+  assert.match(r.stdout, /^argv: --model x y$/m);
+  assert.ok(!r.stderr.includes("sekrit"));
+  assert.ok(!r.stdout.split("\n").some((l) => l.includes("sekrit") && !l.startsWith("ANTHROPIC_AUTH_TOKEN=")));
+});
+
+test("exec refuses before spawning when the env variable is unset", () => {
+  set();
+  const r = run(["exec", "claude-qwen"], execEnv({ LITELLM_KEY: "" }));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /LITELLM_KEY is not set/);
+  assert.ok(!r.stdout.includes("argv:"));
+  const r2 = run(["exec", "claude-qwen"], { ...execEnv(), LITELLM_KEY: undefined });
+  assert.equal(r2.status, 1); assert.match(r2.stderr, /LITELLM_KEY is not set/);
+});
+
+test("exec reads a keychain item and refuses a missing one", () => {
+  set({ ...EXAMPLE, endpoint: { base_url: "http://localhost:4000", api_key: { from: "keychain", item: "herdr/claude-qwen" } } });
+  const r = run(["exec", "claude-qwen"], execEnv());
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^ANTHROPIC_AUTH_TOKEN=fake-secret$/m);
+  set({ ...EXAMPLE, endpoint: { base_url: "http://localhost:4000", api_key: { from: "keychain", item: "herdr/other" } } });
+  const r2 = run(["exec", "claude-qwen"], execEnv());
+  assert.equal(r2.status, 1); assert.match(r2.stderr, /keychain item herdr\/other not found or access denied/); assert.match(r2.stderr, /from = "env"/);
+  assert.ok(!r2.stdout.includes("argv:"));
+});
+
+test("exec with no key source and a codex base", () => {
+  set({ ...EXAMPLE, base: "codex", endpoint: { base_url: "http://localhost:4000", api_key: { from: "none" } }, env: {} });
+  const r = run(["exec", "claude-qwen", "--", "-a", "never"], execEnv());
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^argv: --no-daemon -c model_providers.claude-qwen.name=claude-qwen -c model_providers.claude-qwen.base_url=http:\/\/localhost:4000 -c model_provider=claude-qwen -m qwen3-coder-480b -a never$/m);
+  assert.ok(!/HERDR_HARNESS_KEY/.test(r.stdout));
+});
+
+test("exec labels its own terminal with the harness and its revision", () => {
+  set();
+  const updated = json(["show", "claude-qwen", "--json"]).meta.updated;
+  setState({ terminals: [{ address: "t9", labels: {}, state: "live" }] });
+  const r = run(["exec", "claude-qwen"], execEnv({ LITELLM_KEY: "k", HC_TERMINAL_ID: "t9" }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(hcLog().some((a) => a[0] === "label" && a[1] === "t9" && a.includes("harness=claude-qwen") && a.includes(`harness.rev=${updated}`)), JSON.stringify(hcLog()));
+  assert.ok(!hcLog().some((a) => a.some((x) => String(x).includes("k=") || x === "k")));
+});
+
+test("exec refuses a missing base binary, a broken file and an unknown harness", () => {
+  set();
+  const r = run(["exec", "claude-qwen"], { ...execEnv({ LITELLM_KEY: "k" }), PATH: "/nonexistent" });
+  assert.equal(r.status, 1); assert.match(r.stderr, /base harness claude is not installed/);
+  fs.writeFileSync(file("broken"), "nope\n");
+  assert.match(run(["exec", "broken"], execEnv()).stderr, /line 1/);
+  assert.match(run(["exec", "nope"], execEnv()).stderr, /no harness "nope"/);
+});
