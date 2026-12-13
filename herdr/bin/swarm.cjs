@@ -386,11 +386,44 @@ const rolesDir = () => path.join(configHome(), "roles");
 const roleFile = (name) => path.join(rolesDir(), `${name}.md`);
 const templatesDir = () => process.env.SWARM_TEMPLATES || path.join(process.env.HERDR_CORE_HOME || path.join(os.homedir(), ".config", "herdr-core"), "templates");
 
+let virtualCache = null;
+/** Virtual harnesses from `herdr-harness list --json` (SWARM_HARNESS_CLI overrides the binary); {} when it is not installed.
+ *  Each becomes a harness whose command runs through herdr-harness exec and whose flags/keys are its base's. */
+function loadVirtualHarnesses() {
+  if (virtualCache) return virtualCache;
+  const cli = process.env.SWARM_HARNESS_CLI || "herdr-harness";
+  const argv = cli.endsWith(".cjs") ? [process.execPath, [cli, "list", "--json"]] : [cli, ["list", "--json"]];
+  const r = spawnSync(argv[0], argv[1], { encoding: "utf8", env: { ...process.env, ...(process.env.SWARM_HC ? { HARNESS_HC: process.env.SWARM_HC } : {}) } });
+  const out = {};
+  if (r.error || r.status !== 0) { virtualCache = out; return out; }
+  let rows = [];
+  try { rows = JSON.parse(r.stdout); } catch { rows = []; }
+  for (const row of rows) {
+    if (row.builtin || row.error || !row.name || BUILTIN_HARNESSES[row.name]) continue;
+    const base = BUILTIN_HARNESSES[row.base] ?? BUILTIN_HARNESSES.claude;
+    out[row.name] = { ...base, command: `herdr-harness exec ${row.name} --`, binary: "herdr-harness", coordinatorCommand: undefined, virtual: true, base: row.base, main_model: row.main_model ?? null, host: row.host ?? null, tested: row.tested ?? null, test_ok: row.test_ok ?? null };
+  }
+  virtualCache = out;
+  return out;
+}
+
 function loadHarnesses() {
   const file = path.join(configHome(), "harnesses.json");
   let overrides = {};
   if (fs.existsSync(file)) { try { overrides = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { throw new Usage(`${file} is not valid JSON: ${e.message}`); } }
-  return mergeHarnesses(BUILTIN_HARNESSES, overrides);
+  const merged = mergeHarnesses(BUILTIN_HARNESSES, overrides);
+  for (const [k, v] of Object.entries(loadVirtualHarnesses())) if (!merged[k]) merged[k] = v;
+  return merged;
+}
+
+/** Which harness a member starts with: an explicit flag, the swarm's run override, the role's own
+ *  (unless it says "default"), the swarm template's default_harness, else built-in claude. */
+function resolveHarness({ flag, role, meta }) {
+  if (flag) return String(flag);
+  if (meta?.harness_override) return meta.harness_override;
+  if (role?.harness && role.harness !== "default") return role.harness;
+  const t = meta?.template ? loadTemplates()[meta.template] : null;
+  return t?.default_harness || "claude";
 }
 
 /** The binary a harness command runs: `binary` when given, else the first shell word that is
@@ -402,6 +435,7 @@ function harnessBinary(h) {
 }
 
 function harnessInstalled(name, h) {
+  if (h?.virtual) return harnessInstalled(h.base, BUILTIN_HARNESSES[h.base] ?? {}) && (process.env.SWARM_WHICH != null || harnessInstalled("herdr-harness", { binary: "herdr-harness" }));
   if (process.env.SWARM_WHICH != null) return process.env.SWARM_WHICH.split(":").includes(name);
   const bin = harnessBinary(h);
   if (!bin) return false;
@@ -437,12 +471,12 @@ function fillPrompt(prompt, vars) {
 
 function loadTemplates() {
   const out = {};
-  for (const [name, t] of Object.entries(BUILTIN_TEMPLATES)) out[name] = { name, ...t, source: "default" };
+  for (const [name, t] of Object.entries(BUILTIN_TEMPLATES)) out[name] = { name, ...t, default_harness: null, source: "default" };
   const d = path.join(configHome(), "templates");
   if (fs.existsSync(d)) for (const f of fs.readdirSync(d).filter((f) => f.endsWith(".json")).sort()) {
     const name = f.slice(0, -5);
     if (!validRole(name)) continue;
-    try { const t = JSON.parse(fs.readFileSync(path.join(d, f), "utf8")); out[name] = { name, description: t.description ?? "", roster: Array.isArray(t.roster) ? t.roster : [], source: "custom" }; } catch { /* unreadable template */ }
+    try { const t = JSON.parse(fs.readFileSync(path.join(d, f), "utf8")); out[name] = { name, description: t.description ?? "", roster: Array.isArray(t.roster) ? t.roster : [], default_harness: t.default_harness || null, source: "custom" }; } catch { /* unreadable template */ }
   }
   return out;
 }
@@ -472,7 +506,7 @@ function rosterNames(roster) {
 function launchMember({ id, title, name, role, kind, harnessName, model, args, cwd, task, labels }) {
   const harnesses = loadHarnesses();
   const h = harnesses[harnessName];
-  if (!h) throw new Usage(`role "${role}" names an unknown harness "${harnessName}" (known: ${Object.keys(harnesses).join(", ")}); fix it with swarm config set ${role} --json '{"harness":"claude"}'`);
+  if (!h) throw new Usage(`role "${role}" names an unknown harness "${harnessName}" (known: ${Object.keys(harnesses).join(", ")}); fix it with swarm config set ${role} --json '{"harness":"claude"}', or recreate it in the Harnesses tab`);
   // Advisory only: hc launches in its own environment, whose PATH can differ from this one.
   if (!harnessInstalled(harnessName, h)) process.stderr.write(`swarm: "${harnessBinary(h) || harnessName}" is not found on this PATH; starting anyway (herdr-core resolves it in its own environment)\n`);
   const roles = loadRoles();
@@ -613,12 +647,12 @@ function cmdAdd(pos, flags, brief) {
   if (role === "coordinator") throw new Usage("the coordinator is started by swarm new or swarm start, not swarm add");
   if (liveMembers(id).some((m) => m.name === name)) throw new Usage(`name "${name}" is taken in this swarm`);
   const meta = readMeta(id);
-  const harnessName = String(flags.harness ?? def.harness);
+  const harnessName = resolveHarness({ flag: flags.harness, role: def, meta });
   const model = flags.model != null ? String(flags.model) : def.model || null;
   let args = flags.args != null ? String(flags.args) : def.args || "";
   const perm = flags["permission-mode"] ? String(flags["permission-mode"]) : null;
   if (perm) {
-    if (harnessName !== "claude") throw new Usage("--permission-mode is a Claude Code flag; put other harnesses' flags in --args or the role's args");
+    if (harnessName !== "claude" && loadHarnesses()[harnessName]?.base !== "claude") throw new Usage("--permission-mode is a Claude Code flag; put other harnesses' flags in --args or the role's args");
     assertOneLine(perm, "permission-mode");
     args = `${args} --permission-mode ${perm}`.trim();
   }
@@ -639,21 +673,23 @@ function cmdStart(pos, flags) {
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
   const roles = loadRoles();
   const def = roles.coordinator;
-  const harnessName = String(flags.harness ?? def.harness);
+  const override = flags["harness-all"] ? String(flags["harness-all"]) : null;
+  const templateName = flags.template ? String(flags.template) : null;
+  const harnessName = resolveHarness({ flag: flags.harness, role: def, meta: { harness_override: override, template: templateName } });
   const model = flags.model != null ? String(flags.model) : def.model || null;
   const args = flags.args != null ? String(flags.args) : def.args || "";
   // Everything that can be refused is refused before a swarm folder exists.
+  if (override && !loadHarnesses()[override]) throw new Usage(`--harness-all names an unknown harness "${override}" (known: ${Object.keys(loadHarnesses()).join(", ")})`);
   const h = loadHarnesses()[harnessName];
   if (!h) throw new Usage(`unknown harness "${harnessName}" (known: ${Object.keys(loadHarnesses()).join(", ")})`);
   assertOneLine(model, "model"); assertOneLine(args, "args");
   assertNoBypass(launchCommand(h, { model, args, kind: "coordinator", home: os.homedir() }), "the coordinator launch command");
-  const templateName = flags.template ? String(flags.template) : null;
   const templates = loadTemplates();
   if (templateName && !templates[templateName]) throw new Usage(`unknown template "${templateName}" (have: ${Object.keys(templates).join(", ")})`);
   const roster = checkRoster(flags.roster ? parseRosterArg(flags.roster) : templateName ? templates[templateName].roster : [], roles);
   const meta = createSwarm(title, cwd, null);
   const id = meta.id;
-  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.coordinator_launched = true; });
+  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.coordinator_launched = true; if (override) m.harness_override = override; });
   systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
   const names = rosterNames(roster);
@@ -835,7 +871,7 @@ function cmdConfig(pos, flags) {
     if (role !== "coordinator" && next.reports_to !== "coordinator" && !roles[String(next.reports_to)]) throw new Usage(`reports_to must be coordinator or an existing role (have: ${Object.keys(roles).join(", ")})`);
     assertNoBypass(next.args, `the ${role} role's args`);
     const harnesses = loadHarnesses();
-    if (!harnesses[next.harness]) throw new Usage(`unknown harness "${next.harness}" (known: ${Object.keys(harnesses).join(", ")}); add it to ${path.join(configHome(), "harnesses.json")}`);
+    if (next.harness !== "default" && !harnesses[next.harness]) throw new Usage(`unknown harness "${next.harness}" (known: default, ${Object.keys(harnesses).join(", ")}); add it to ${path.join(configHome(), "harnesses.json")} or create it in the Harnesses tab`);
     fs.mkdirSync(rolesDir(), { recursive: true });
     const front = { harness: next.harness, model: next.model, args: next.args, description: next.description, count: String(next.count), auto_approve_edits: next.auto_approve_edits ? "true" : "", auto_approve_shell: next.auto_approve_shell ? "true" : "" };
     if (role !== "coordinator") front.reports_to = String(next.reports_to);
@@ -862,7 +898,7 @@ function cmdTemplates(pos, flags) {
   if (!sub || sub === "ls" || sub === "list") {
     const list = Object.values(templates);
     if (flags.json) return JSON.stringify(list);
-    return list.map((t) => `${t.name.padEnd(14)} ${t.source.padEnd(8)} ${t.roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}  ${t.description}`).join("\n");
+    return list.map((t) => `${t.name.padEnd(14)} ${t.source.padEnd(8)} ${t.roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}  ${t.description}${t.default_harness ? `  (default harness: ${t.default_harness})` : ""}`).join("\n");
   }
   if (!name || !validRole(name)) throw new Usage("usage: swarm templates [set <name> --json '{description, roster:[{role,count}]}' | rm <name>]");
   const d = path.join(configHome(), "templates");
@@ -872,9 +908,11 @@ function cmdTemplates(pos, flags) {
     const roster = checkRoster(patch.roster ?? templates[name]?.roster ?? [], loadRoles());
     const description = String(patch.description ?? templates[name]?.description ?? "");
     assertOneLine(description, "description");
+    const defaultHarness = patch.default_harness !== undefined ? (patch.default_harness ? String(patch.default_harness) : null) : templates[name]?.default_harness ?? null;
+    if (defaultHarness && !loadHarnesses()[defaultHarness]) throw new Usage(`default_harness names an unknown harness "${defaultHarness}" (known: ${Object.keys(loadHarnesses()).join(", ")})`);
     fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(d, `${name}.json`), JSON.stringify({ description, roster }, null, 2) + "\n");
-    return `${name}: ${roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}`;
+    fs.writeFileSync(path.join(d, `${name}.json`), JSON.stringify({ description, roster, ...(defaultHarness ? { default_harness: defaultHarness } : {}) }, null, 2) + "\n");
+    return `${name}: ${roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}${defaultHarness ? ` (default harness: ${defaultHarness})` : ""}`;
   }
   if (sub === "rm") {
     const f = path.join(d, `${name}.json`);
@@ -928,7 +966,7 @@ function cmdHarnesses(_pos, flags) {
   const hs = loadHarnesses();
   const list = Object.entries(hs).map(([name, h]) => ({ name, ...h, installed: harnessInstalled(name, h) }));
   if (flags.json) return JSON.stringify(list);
-  return list.map((h) => `${h.name.padEnd(13)} ${h.installed ? "installed" : "-        "}  ${h.command}`).join("\n") + `\n\nOverride any field in ${path.join(configHome(), "harnesses.json")}`;
+  return list.map((h) => `${h.name.padEnd(13)} ${h.installed ? "installed" : "-        "}  ${h.virtual ? `virtual: ${h.base} → ${h.host} (${h.main_model})` : h.command}`).join("\n") + `\n\nOverride any field in ${path.join(configHome(), "harnesses.json")}; virtual harnesses: herdr-harness list`;
 }
 
 function cmdPost(pos, flags) {
@@ -1110,7 +1148,7 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
 The current swarm is the caller's own (hc labels), else --swarm <id> / $SWARM_ID, else the newest live one.
 Files: ${swarmHome()}/<id>/{swarm.json,board.jsonl}`;
 
-const VALUE_FLAGS = new Set(["args", "model", "harness", "title", "cwd", "reason", "swarm", "as", "kind", "since", "last", "mentions", "role", "permission-mode", "name", "agent"]);
+const VALUE_FLAGS = new Set(["args", "model", "harness", "title", "cwd", "reason", "swarm", "as", "kind", "since", "last", "mentions", "role", "permission-mode", "name", "agent", "harness-all"]);
 
 /** `--k v`, `--k=v`, bare `--k`; `--` ends flags. A value flag always takes the next token, even one starting with dashes (`--args "--thinking high"`). */
 function parseArgv(argv) {

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(here, "..", "bin", "swarm.cjs");
 const FAKE = path.join(here, "..", "fixtures", "fake-hc.cjs");
+const HARNESS_CLI = path.join(here, "..", "bin", "herdr-harness.cjs");
 
 let tmp, home, log, state;
 beforeEach(() => {
@@ -22,7 +23,7 @@ beforeEach(() => {
 const setState = (s) => fs.writeFileSync(state, JSON.stringify(s));
 const hcLog = () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l).filter((a) => a !== "--json"));
 const swarm = (args, env = {}) =>
-  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...process.env, SWARM_HOME: home, SWARM_CONFIG_HOME: path.join(tmp, "cfg"), SWARM_TEMPLATES: path.join(tmp, "templates"), SWARM_WHICH: "claude:codex:pi", SWARM_HERDR_APP: "/nonexistent/herdr-app", SWARM_HC: FAKE, FAKE_HC_LOG: log, FAKE_HC_STATE: state, HC_TERMINAL_ID: "t1", ...env } });
+  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...process.env, SWARM_HOME: home, SWARM_CONFIG_HOME: path.join(tmp, "cfg"), SWARM_TEMPLATES: path.join(tmp, "templates"), SWARM_WHICH: "claude:codex:pi", SWARM_HERDR_APP: "/nonexistent/herdr-app", SWARM_HC: FAKE, FAKE_HC_LOG: log, FAKE_HC_STATE: state, HC_TERMINAL_ID: "t1", SWARM_HARNESS_CLI: HARNESS_CLI, HERDR_HARNESSES_HOME: path.join(tmp, "harnesses"), HERDR_APP_HOME: path.join(tmp, "app"), HARNESS_WHICH: "claude:codex", ...env } });
 const swarmDirs = () => (fs.existsSync(home) ? fs.readdirSync(home) : []);
 const readJson = (id) => JSON.parse(fs.readFileSync(path.join(home, id, "swarm.json"), "utf8"));
 const board = (id) => fs.readFileSync(path.join(home, id, "board.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -657,4 +658,96 @@ test("templates rm on a built-in with an override resets it", () => {
   assert.equal(t.source, "default");
   assert.deepEqual(t.roster, [{ role: "worker", count: 1 }, { role: "verifier", count: 1 }]);
   assert.equal(swarm(["templates", "rm", "pair"]).status, 2, "nothing to reset twice");
+});
+
+
+// ---------------------------------------------------------------- virtual harnesses
+
+const QWEN = { name: "claude-qwen", base: "claude", endpoint: { base_url: "http://localhost:4000", api_key: { from: "env", name: "LITELLM_KEY" } }, models: { main: "qwen3-coder-480b", fast: "qwen3-coder-30b" }, env: { API_TIMEOUT_MS: "600000" } };
+const harness = (h = QWEN) => {
+  const r = spawnSync(process.execPath, [HARNESS_CLI, "set", h.name, "--json", JSON.stringify(h)], { encoding: "utf8", env: { ...process.env, HERDR_HARNESSES_HOME: path.join(tmp, "harnesses"), HERDR_APP_HOME: path.join(tmp, "app"), SWARM_CONFIG_HOME: path.join(tmp, "cfg"), SWARM_HOME: home, HARNESS_HC: FAKE, FAKE_HC_LOG: log, FAKE_HC_STATE: state } });
+  assert.equal(r.status, 0, r.stderr);
+};
+const lastRun = () => JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+const command = () => lastRun().template.content.match(/^command: (.*)$/m)[1];
+
+test("harnesses --json lists virtual harnesses after the built-ins", () => {
+  harness();
+  const rows = JSON.parse(swarm(["harnesses", "--json"]).stdout);
+  const q = rows.find((r) => r.name === "claude-qwen");
+  assert.equal(rows.indexOf(q) > rows.findIndex((r) => r.name === "goose"), true);
+  assert.equal(q.virtual, true); assert.equal(q.base, "claude"); assert.equal(q.main_model, "qwen3-coder-480b"); assert.equal(q.host, "localhost:4000"); assert.equal(q.installed, true);
+  assert.equal(q.command, "herdr-harness exec claude-qwen --");
+  assert.equal(q.modelFlag, "--model M"); assert.deepEqual(q.approveKeys, ["enter"]);
+  assert.match(swarm(["harnesses"]).stdout, /claude-qwen.*virtual.*claude → localhost:4000/);
+  assert.equal(rows.some((r) => r.name === "claude" && !r.virtual), true);
+});
+
+test("add --harness <virtual> launches through herdr-harness exec and labels the member", () => {
+  harness();
+  const id = newSwarm();
+  const r = swarm(["add", "w1", "--harness", "claude-qwen", "--model", "kimi-k2", "--", "Do x"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(command(), 'herdr-harness exec claude-qwen -- --model kimi-k2 --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"');
+  assert.ok(lastRun().argv.includes("swarm.harness=claude-qwen"));
+  assert.equal(readJson(id).members.w1.harness, "claude-qwen");
+});
+
+test("a role on a virtual harness; a role set to the template default; the built-in fallback", () => {
+  harness();
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "claude-qwen" })]).status, 0);
+  assert.equal(swarm(["config", "set", "verifier", "--json", JSON.stringify({ harness: "default" })]).status, 0);
+  assert.equal(swarm(["templates", "set", "pair", "--json", JSON.stringify({ default_harness: "claude-qwen" })]).status, 0);
+  assert.equal(JSON.parse(swarm(["templates", "--json"]).stdout).find((t) => t.name === "pair").default_harness, "claude-qwen");
+  assert.equal(JSON.parse(swarm(["templates", "--json"]).stdout).find((t) => t.name === "solo").default_harness, null);
+  assert.match(swarm(["templates"]).stdout, /pair.*default harness: claude-qwen/);
+  const id = newSwarm();
+  assert.equal(swarm(["add", "w1", "--role", "worker", "--", "Do x"]).status, 0);
+  assert.match(command(), /^herdr-harness exec claude-qwen -- /);
+  // no template on this swarm: "default" falls back to the built-in claude
+  assert.equal(swarm(["add", "v1", "--role", "verifier", "--", "Verify"]).status, 0);
+  assert.match(command(), /^claude /); assert.ok(lastRun().argv.includes("swarm.harness=claude"));
+  // a swarm started from the pair template: the verifier follows default_harness
+  const r = swarm(["start", "Ship it", "--template", "pair", "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const id2 = r.stdout.split("\n")[0].trim();
+  assert.equal(swarm(["add", "verifier-1", "--role", "verifier", "--swarm", id2, "--", "Verify"], { HC_TERMINAL_ID: "" }).status, 0);
+  assert.match(command(), /^herdr-harness exec claude-qwen -- /);
+  assert.equal(readJson(id2).members["verifier-1"].harness, "claude-qwen");
+});
+
+test("start --harness-all overrides every member for that run only", () => {
+  harness();
+  const r = swarm(["start", "Ship it", "--template", "pair", "--harness-all", "claude-qwen", "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const id = r.stdout.split("\n")[0].trim();
+  assert.equal(readJson(id).harness_override, "claude-qwen");
+  assert.match(command(), /^herdr-harness exec claude-qwen -- /, "the coordinator too");
+  assert.match(r.stdout, /coordinator: .*claude-qwen/);
+  assert.equal(swarm(["add", "worker-1", "--swarm", id, "--", "Do x"], { HC_TERMINAL_ID: "" }).status, 0);
+  assert.match(command(), /^herdr-harness exec claude-qwen -- /);
+  assert.equal(JSON.parse(swarm(["templates", "--json"]).stdout).find((t) => t.name === "pair").default_harness, null, "the template is unchanged");
+  assert.equal(JSON.parse(swarm(["config", "--json"]).stdout).find((x) => x.name === "worker").harness, "claude", "roles unchanged");
+  const bad = swarm(["start", "x", "--harness-all", "nope", "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  assert.equal(bad.status, 2); assert.match(bad.stderr, /nope/);
+});
+
+test("a role whose virtual harness is gone is refused by name", () => {
+  harness();
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "claude-qwen" })]).status, 0);
+  fs.unlinkSync(path.join(tmp, "harnesses", "claude-qwen.toml"));
+  const id = newSwarm();
+  const r = swarm(["add", "w1", "--", "Do x"]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /unknown harness "claude-qwen"/);
+  assert.equal(swarm(["templates", "set", "pair", "--json", JSON.stringify({ default_harness: "nope" })]).status, 2);
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "nope" })]).status, 2);
+  const rows = JSON.parse(swarm(["config", "--json"]).stdout);
+  assert.equal(rows.find((x) => x.name === "worker").harness, "claude-qwen", "the role still names it so the UI can flag it");
+});
+
+test("swarm works when herdr-harness is not installed", () => {
+  const rows = JSON.parse(swarm(["harnesses", "--json"], { SWARM_HARNESS_CLI: "/nonexistent/herdr-harness" }).stdout);
+  assert.ok(rows.some((r) => r.name === "claude") && !rows.some((r) => r.virtual));
+  const id = newSwarm();
+  assert.equal(swarm(["add", "w1", "--", "Do x"], { SWARM_HARNESS_CLI: "/nonexistent/herdr-harness" }).status, 0);
 });
