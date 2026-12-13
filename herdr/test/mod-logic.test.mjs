@@ -83,3 +83,36 @@ test("groupMembers carries the harness label", async () => {
   const h = groupMembers([{ address: "t3", labels: { swarm: "s", "swarm.name": "q", "swarm.role": "worker" }, status: "idle" }], [], "s");
   assert.equal(h.standing_by[0].harness, null);
 });
+
+test("swarmStatus: pill word, color key and the clock it counts from", async () => {
+  const { swarmStatus } = await import("../mods/swarm/logic.js");
+  const now = 1_000_000;
+  assert.deepEqual(swarmStatus({ status: "live", created: now - 60_000 }, now), { word: "running", color: "working", since: 60_000 });
+  assert.deepEqual(swarmStatus({ status: "paused", created: now - 5000 }, now), { word: "paused", color: "blocked", since: 5000 });
+  assert.deepEqual(swarmStatus({ status: "stopped", created: 1, finished: now - 10 }, now), { word: "stopped", color: "blocked", since: 10 });
+  assert.deepEqual(swarmStatus({ status: "done", created: 1, finished: now - 10 }, now).word, "done");
+  assert.equal(swarmStatus({ status: "done", created: 1, finished: now - 10 }, now).color, "done");
+  assert.equal(swarmStatus({ status: "failed", created: 1 }, now).color, "blocked");
+});
+
+test("approvalCards lists blocked members with their task", async () => {
+  const { approvalCards } = await import("../mods/swarm/logic.js");
+  const groups = { needs_you: [{ name: "w2", status: "blocked", task: "Wants to run make migrate" }, { name: "w3", status: "error", task: null }], active: [], standing_by: [], retired: [] };
+  assert.deepEqual(approvalCards(groups), [{ name: "w2", text: "Wants to run make migrate", kind: "blocked" }, { name: "w3", text: "hit an error; open its pane", kind: "error" }]);
+});
+
+test("blockedTransitions reports members that just turned blocked", async () => {
+  const { blockedTransitions } = await import("../mods/swarm/logic.js");
+  assert.deepEqual(blockedTransitions({ w1: "working", w2: "working" }, { w1: "blocked", w2: "working", w3: "blocked" }), ["w1", "w3"]);
+  assert.deepEqual(blockedTransitions({ w1: "blocked" }, { w1: "blocked" }), []);
+  assert.deepEqual(blockedTransitions(null, { w1: "blocked" }), [], "first observation never toasts");
+});
+
+test("roster helpers", async () => {
+  const { rosterFromTemplate, rosterArg } = await import("../mods/swarm/logic.js");
+  const roles = [{ name: "worker", harness: "codex", model: "gpt" }, { name: "verifier", harness: "claude", model: "" }];
+  const rows = rosterFromTemplate({ roster: [{ role: "worker", count: 2 }, { role: "verifier", count: 1 }] }, roles);
+  assert.deepEqual(rows, [{ role: "worker", count: 2, harness: "codex", model: "gpt" }, { role: "verifier", count: 1, harness: "claude", model: "" }]);
+  assert.equal(rosterArg(rows), "worker=2,verifier=1");
+  assert.equal(rosterArg([{ role: "worker", count: 0 }]), "");
+});

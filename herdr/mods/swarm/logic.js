@@ -104,3 +104,39 @@ export function roleRows(roles, harnesses) {
     return { ...r, known: Boolean(h), installed: Boolean(h?.installed) };
   });
 }
+
+const STATUS_WORD = { live: "running", paused: "paused", stopped: "stopped", done: "done", failed: "failed" };
+const STATUS_COLOR = { live: "working", paused: "blocked", stopped: "blocked", done: "done", failed: "blocked" };
+
+/** The header pill: word, theme color key, and how long since it started (or finished). */
+export function swarmStatus(meta, now = Date.now()) {
+  const status = meta?.status ?? "live";
+  const finished = status === "live" || status === "paused" ? null : meta?.finished ?? null;
+  return { word: STATUS_WORD[status] ?? status, color: STATUS_COLOR[status] ?? "dim", since: Math.max(0, now - (finished ?? meta?.created ?? now)) };
+}
+
+/** One card per member that needs the person: blocked (approval) or error. */
+export function approvalCards(groups) {
+  return (groups?.needs_you ?? []).map((m) => ({
+    name: m.name,
+    text: m.status === "error" ? "hit an error; open its pane" : m.task || "waiting for your answer in its terminal",
+    kind: m.status === "error" ? "error" : "blocked",
+  }));
+}
+
+/** Names that turned blocked since the previous observation (none on the first). */
+export function blockedTransitions(prev, next) {
+  if (!prev) return [];
+  return Object.entries(next ?? {}).filter(([name, s]) => s === "blocked" && prev[name] !== "blocked").map(([name]) => name);
+}
+
+/** Roster rows for the New swarm form: the template's counts with each role's harness and model. */
+export function rosterFromTemplate(template, roles) {
+  const byName = new Map((roles ?? []).map((r) => [r.name, r]));
+  return (template?.roster ?? []).map((r) => ({ role: r.role, count: r.count, harness: byName.get(r.role)?.harness ?? "?", model: byName.get(r.role)?.model ?? "" }));
+}
+
+/** `worker=2,verifier=1` for `swarm start --roster`; roles with zero members drop out. */
+export function rosterArg(rows) {
+  return (rows ?? []).filter((r) => r.count > 0).map((r) => `${r.role}=${r.count}`).join(",");
+}

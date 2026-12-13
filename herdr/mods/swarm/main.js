@@ -1,47 +1,65 @@
-// Swarm: the live board and the members of a swarm run by the `swarm` CLI.
-// Reads ~/.herdr/swarms/<id>/{swarm.json,board.jsonl} and the swarm.* labels on
-// herdr-core terminals. Posts as @you through the CLI, which routes @mentions.
-// Props: { swarm?: id } for a pane or tab; { view: "menu", member, swarm } for the popup.
+// Swarm: the console for swarms run by the `swarm` CLI. Reads ~/.herdr/swarms/<id>/{swarm.json,
+// board.jsonl}, the swarm.* labels on herdr-core terminals and `swarm config/templates/harnesses
+// --json`; every action goes through the CLI. Props: { swarm?: id, tab?: "board"|"members"|
+// "config"|"swarms" } for a pane or tab; { view: "add", swarm } for the Add member dialog;
+// { view: "switch", swarm } for the swarm picker popup; { view: "sidebar" } for the sidebar row.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { terminals, panes, focused, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
-import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows } from "./logic.js";
+import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg } from "./logic.js";
 
-const WIDE = 800; // px: a tab's width, where board and members sit side by side
+const WIDE = 800; // px: a tab's width, where the board and the members column sit side by side
+const SIDE = 380; // px: the members column
 const KIND_COLOR = { done: "done", blocked: "blocked", question: "blocked", contract: "working", need: "working" };
-const GROUPS = [["active", "Active"], ["needs_you", "Needs you"], ["standing_by", "Standing by"], ["retired", "Retired"]];
-const WORDS = { working: "working", blocked: "needs you", error: "error", idle: "idle", done: "finished" };
+const WORDS = { working: "working", blocked: "blocked", error: "error", idle: "idle", done: "finished" };
+const STATUS_COLOR = { working: "working", blocked: "blocked", error: "blocked" };
+const ACTIVE = new Set(["live", "paused"]);
+const FIELD_VARS = "{name} {objective} {coordinator} {swarm} {title}";
 const fmtTime = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}`; };
+const base = (p) => (p ?? "").split("/").filter(Boolean).pop() ?? "";
 
 export default class Swarm extends View {
   init(_props, cx) {
     this.root = `${home()}/.herdr/swarms`;
+    this.configHome = `${home()}/.herdr/swarm`;
     this.swarms = [];
     this.current = props()?.swarm ?? null;
     this.board = { posts: [], bad: 0 };
     this.tab = props()?.tab ?? localStorage.getItem("swarm.tab") ?? "board";
+    this.side = this.tab === "config" || this.tab === "swarms" ? this.tab : "members";
+    this.mainView = "board";
     this.filter = null;
     this.follow = true;
     this.posting = false;
-    this.foldRetired = true;
-    this.confirmRetire = false;
+    this.selected = null;
+    this.confirm = null;
+    this.expanded = null;
+    this.editor = null;
+    this.newTemplate = null;
     this.now = Date.now();
     this.seenAtOpen = null;
+    this.prevStatus = {};
+    this.config = { roles: [], harnesses: [], templates: [], loaded: false, error: null };
     this.handle = cx.focus_handle();
-    this.config = { roles: [], harnesses: [], loaded: false, error: null };
-    this.configHome = `${home()}/.herdr/swarm`;
-    if (props()?.view === "menu") return;
-    if (props()?.view === "role") { this.initRole(cx); return; }
+    const view = props()?.view;
+    if (view === "sidebar" || view === "switch") return;
+    if (view === "add") { this.initAdd(cx); return; }
     this.scroll = ScrollHandle.new();
-    this.startInput = InputState.new({ placeholder: "Describe the task for a new swarm…" });
-    this.startInput.on("submit", (_e, cx) => this.startSwarm(cx));
-    this.startInput.on("change", (_e, cx) => cx.notify());
-    this.starting = false;
     this.input = InputState.new({ placeholder: "Message the swarm… (@name to address, @all for everyone)" });
     this.input.on("submit", (_e, cx) => this.send(cx));
     this.input.on("change", (_e, cx) => cx.notify());
+    this.form = {
+      task: TextareaState.new({ placeholder: "What should the swarm achieve, and how do we verify it?", rows: 4 }),
+      folder: InputState.new({ placeholder: "folder the swarm works in" }),
+      template: "feature-team",
+      roster: null,
+      ownTab: true,
+      starting: false,
+    };
+    this.form.task.on("change", (_e, cx) => cx.notify());
+    this.form.folder.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
     cx.spawn(async (cx) => { await this.reload(); cx.notify(); });
     cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); });
@@ -62,7 +80,8 @@ export default class Swarm extends View {
     cx.timer.every(30000, (cx) => { this.now = Date.now(); cx.notify(); });
   }
 
-  // The newest swarm.json first; the shown board.
+  // ---------------------------------------------------------------- data
+
   async reload() {
     let dirs = [];
     try { dirs = await fs.readdir(this.root); } catch { dirs = []; }
@@ -73,9 +92,9 @@ export default class Swarm extends View {
       try { metas.push(JSON.parse(txt)); } catch { /* half-written */ }
     }
     metas.sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
-    this.swarms = metas;
-    const want = this.current ?? props()?.swarm ?? metas.find((m) => m.status === "live")?.id ?? metas[0]?.id ?? null;
-    this.current = metas.some((m) => m.id === want) ? want : metas[0]?.id ?? null;
+    this.swarms = metas.filter((m) => !m.archived);
+    const want = this.current ?? props()?.swarm ?? this.swarms.find((m) => ACTIVE.has(m.status))?.id ?? this.swarms[0]?.id ?? null;
+    this.current = this.swarms.some((m) => m.id === want) ? want : this.swarms[0]?.id ?? null;
     const before = this.board.posts.length;
     const txt = this.current ? await readTextFile(`${this.root}/${this.current}/board.jsonl`) : null;
     this.board = parseBoard(txt ?? "");
@@ -83,26 +102,57 @@ export default class Swarm extends View {
     if (this.board.posts.length !== before && this.follow) this.toEnd();
   }
 
-  seen() { return Number(localStorage.getItem(`swarm.seen.${this.current}`) ?? 0); }
-  markSeen(seq) { if (seq > this.seen()) localStorage.setItem(`swarm.seen.${this.current}`, String(seq)); }
-  toEnd() { const n = this.visiblePosts().length; if (n) this.scroll.scroll_to_item(n - 1); }
-  visiblePosts() { return filterPosts(this.board.posts, this.filter); }
-
-  pick(id) {
-    this.current = id;
-    this.filter = null;
-    this.seenAtOpen = this.seen();
-    this.board = { posts: [], bad: 0 };
+  async loadConfig() {
+    try {
+      const [r, h, t] = await Promise.all([this.cli(["config", "--json"]), this.cli(["harnesses", "--json"]), this.cli(["templates", "--json"])]);
+      if (r.code !== 0 || h.code !== 0 || t.code !== 0) { this.config.error = (r.stderr || h.stderr || t.stderr || "swarm config failed").trim(); this.config.loaded = false; return; }
+      this.config = { roles: JSON.parse(r.stdout), harnesses: JSON.parse(h.stdout), templates: JSON.parse(t.stdout), loaded: true, error: null };
+    } catch (e) {
+      this.config.error = String(e.message ?? e);
+      this.config.loaded = false;
+    }
   }
 
-  // The CLI, installed by install.sh; routing lives there, not here.
   async cli(args) {
     const paths = [`${home()}/.local/bin/swarm`, "swarm"];
     let last = null;
     for (const p of paths) {
-      try { return await exec(p, args, { timeout: 60000 }); } catch (e) { last = e; }
+      try { return await exec(p, args, { timeout: 120000 }); } catch (e) { last = e; }
     }
     throw new Error(`swarm CLI not found (${last?.message ?? "install.sh puts it in ~/.local/bin"})`);
+  }
+
+  /** Runs a CLI action, toasts a failure, reloads, redraws. */
+  act(cx, args, { title = "Swarm", done = null, then = null } = {}) {
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.cli(args);
+        if (r.code !== 0) notify({ title, body: (r.stderr || r.stdout).trim(), level: "error" });
+        else if (done) notify({ title, body: done, level: "success" });
+        if (r.code === 0 && then) then(r);
+      } catch (e) {
+        notify({ title, body: String(e.message ?? e), level: "error" });
+      }
+      await this.reload();
+      await this.loadConfig();
+      cx.notify();
+    });
+  }
+
+  seen() { return Number(localStorage.getItem(`swarm.seen.${this.current}`) ?? 0); }
+  markSeen(seq) { if (seq > this.seen()) localStorage.setItem(`swarm.seen.${this.current}`, String(seq)); }
+  toEnd() { const n = this.visiblePosts().length; if (n) this.scroll.scroll_to_item(n - 1); }
+  visiblePosts() { return filterPosts(this.board.posts, this.filter); }
+  meta() { return this.swarms.find((m) => m.id === this.current) ?? null; }
+
+  pick(id) {
+    this.current = id;
+    this.filter = null;
+    this.selected = null;
+    this.confirm = null;
+    this.mainView = "board";
+    this.seenAtOpen = this.seen();
+    this.board = { posts: [], bad: 0 };
   }
 
   send(cx) {
@@ -115,9 +165,10 @@ export default class Swarm extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await this.cli(["post", "--swarm", id, "--as", "you", text]);
-        if (r.code !== 0) notify({ title: "Swarm: post failed", body: (r.stderr || r.stdout).trim(), level: "error" });
+        if (r.code !== 0) { notify({ title: "Swarm: post failed", body: (r.stderr || r.stdout).trim(), level: "error" }); this.input.set_value(text); }
       } catch (e) {
         notify({ title: "Swarm: post failed", body: String(e.message ?? e), level: "error" });
+        this.input.set_value(text);
       }
       this.posting = false;
       this.follow = true;
@@ -126,175 +177,62 @@ export default class Swarm extends View {
     });
   }
 
-  retire(cx, id, name) {
-    cx.spawn(async (cx) => {
-      try {
-        const r = await this.cli(["retire", "--swarm", id, name, "--reason", "retired from the Swarm panel"]);
-        if (r.code !== 0) notify({ title: `Swarm: could not retire @${name}`, body: (r.stderr || r.stdout).trim(), level: "error" });
-      } catch (e) {
-        notify({ title: `Swarm: could not retire @${name}`, body: String(e.message ?? e), level: "error" });
-      }
-      cx.notify();
-    });
-  }
-
   open(m) {
-    if (!m.live || !m.address) return;
+    if (!m?.live || !m.address) return;
     if (panes().some((p) => p.terminal === m.address)) run("pane.focus", { terminal: m.address });
     else run("terminal.peek", { terminal: m.address });
   }
 
-  // The roles and the harness table, as the CLI reports them.
-  async loadConfig() {
-    try {
-      const [r, h] = await Promise.all([this.cli(["config", "--json"]), this.cli(["harnesses", "--json"])]);
-      if (r.code !== 0 || h.code !== 0) { this.config.error = (r.stderr || h.stderr || "swarm config failed").trim(); return; }
-      this.config = { roles: JSON.parse(r.stdout), harnesses: JSON.parse(h.stdout), loaded: true, error: null };
-    } catch (e) {
-      this.config.error = String(e.message ?? e);
-    }
-  }
-
   startSwarm(cx) {
-    const text = this.startInput.value().trim();
-    if (!text || this.starting) return;
-    this.starting = true;
-    const cwd = this.lastCwd ?? home();
+    const task = this.form.task.value().trim();
+    if (!task || this.form.starting) return;
+    const folder = this.form.folder.value().trim() || this.lastCwd || home();
+    const rows = this.rosterRows();
+    const roster = rows ? rosterArg(rows) : "";
+    // An emptied roster means "coordinator alone": the solo template says so without a roster flag.
+    const shape = rows && !roster ? ["--template", "solo"] : [...(this.form.template ? ["--template", this.form.template] : []), ...(roster ? ["--roster", roster] : [])];
+    const args = ["start", task, "--cwd", folder, ...shape, ...(this.form.ownTab ? [] : ["--no-tab"])];
+    this.form.starting = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await this.cli(["start", text, "--cwd", cwd]);
+        const r = await this.cli(args);
         if (r.code !== 0) notify({ title: "Swarm: could not start", body: (r.stderr || r.stdout).trim(), level: "error" });
-        else { this.startInput.set_value(""); this.current = null; this.tab = "board"; notify({ title: "Swarm started", body: r.stdout.split("\n")[1] ?? "", level: "success" }); }
+        else { this.form.task.set_value(""); this.form.roster = null; this.current = null; this.mainView = "board"; this.side = "members"; this.tab = "board"; notify({ title: "Swarm started", body: r.stdout.split("\n")[1] ?? "", level: "success" }); }
       } catch (e) {
         notify({ title: "Swarm: could not start", body: String(e.message ?? e), level: "error" });
       }
-      this.starting = false;
+      this.form.starting = false;
       await this.reload();
       cx.notify();
     });
   }
 
-  // ---------------------------------------------------------------- role editor (a dialog copy)
-
-  initRole(cx) {
-    const p = props() ?? {};
-    this.isNew = !p.role;
-    this.roleName = p.role ?? "";
-    this.nameInput = InputState.new({ placeholder: "role name (a-z, 0-9, -, _)", value: this.roleName });
-    this.modelInput = InputState.new({ placeholder: "model (empty: the harness default)" });
-    this.argsInput = InputState.new({ placeholder: "extra launch args" });
-    this.descInput = InputState.new({ placeholder: "one line: what this role does" });
-    this.promptArea = TextareaState.new({ placeholder: "The role prompt. The swarm protocol is appended automatically.", rows: 12 });
-    for (const st of [this.nameInput, this.modelInput, this.argsInput, this.descInput, this.promptArea]) st.on("change", (_e, cx) => cx.notify());
-    this.harness = "claude";
-    this.role = null;
-    this.busy = false;
-    this.confirmDelete = false;
-    cx.spawn(async (cx) => {
-      await this.loadConfig();
-      const r = this.config.roles.find((x) => x.name === this.roleName);
-      if (r) {
-        this.role = r;
-        this.harness = r.harness;
-        this.modelInput.set_value(r.model ?? "");
-        this.argsInput.set_value(r.args ?? "");
-        this.descInput.set_value(r.description ?? "");
-        this.promptArea.set_value(r.prompt ?? "");
-      }
-      cx.notify();
-      cx.timer.after(50, () => (this.isNew ? this.nameInput : this.promptArea).focus());
-    });
+  rosterRows() {
+    if (this.form.roster) return this.form.roster;
+    const t = this.config.templates.find((x) => x.name === this.form.template);
+    return t ? rosterFromTemplate(t, this.config.roles) : null;
   }
 
-  roleAction(cx, args, done) {
-    if (this.busy) return;
-    this.busy = true;
-    cx.spawn(async (cx) => {
-      try {
-        const r = await this.cli(args);
-        if (r.code !== 0) notify({ title: "Swarm config", body: (r.stderr || r.stdout).trim(), level: "error" });
-        else { notify({ title: "Swarm config", body: done, level: "success" }); closeOverlay(props().overlay); }
-      } catch (e) {
-        notify({ title: "Swarm config", body: String(e.message ?? e), level: "error" });
-      }
-      this.busy = false;
-      cx.notify();
-    });
-  }
-
-  roleView(t) {
-    const name = this.isNew ? this.nameInput.value().trim() : this.roleName;
-    const field = (label, el) => v_flex().gap(4).child(div().text_size(11).text_color(t.dim).child(label)).child(el);
-    const input = (st) => Input.new(st).h(30).px(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground);
-    const button = (id, text, kind, action) => h_flex().id(id).h(30).px(12).items_center().rounded(8).text_size(12.5).font_medium().cursor_pointer()
-      .border_1().border_color(kind === "primary" ? t.solid : t.input).bg(kind === "primary" ? t.solid : t.raised)
-      .text_color(kind === "primary" ? t.solid_foreground : kind === "danger" ? t.blocked : t.foreground)
-      .hover((s) => s.opacity(0.88)).on_click(action).child(text);
-    const chips = h_flex().flex_wrap().gap(6).children(this.config.harnesses.map((h) => {
-      const on = this.harness === h.name;
-      return this.chip(t, `h-${h.name}`, h.installed ? h.name : `${h.name} (not installed)`, on, (_e, cx) => { this.harness = h.name; cx.notify(); }, h.command);
-    }));
-    const save = () => {
-      const json = JSON.stringify({ harness: this.harness, model: this.modelInput.value().trim(), args: this.argsInput.value().trim(), description: this.descInput.value().trim(), prompt: this.promptArea.value() });
-      return (_e, cx) => this.roleAction(cx, ["config", "set", name, "--json", json], `${name} saved`);
-    };
-    return v_flex().id("role").track_focus(this.handle).w_full().min_h(0).p(18).gap(12).bg(t.popover).text_color(t.foreground)
-      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
-      .child(h_flex().items_center()
-        .child(div().flex_1().text_size(15).font_semibold().child(this.isNew ? "New role" : `Role: ${this.roleName}`))
-        .when(Boolean(this.role), (el) => el.child(div().text_size(11).text_color(t.dim).child(this.role.source === "default" ? "built-in default" : "custom")))
-        .child(div().ml(10).text_size(11).text_color(t.dim).child("Esc")))
-      .when(this.isNew, (el) => el.child(field("Name", input(this.nameInput))))
-      .child(field("Harness", this.config.loaded ? chips : div().text_size(12).text_color(t.dim).child(this.config.error ?? "loading…")))
-      .child(h_flex().gap(10).child(div().flex_1().child(field("Model", input(this.modelInput)))).child(div().flex_1().child(field("Args", input(this.argsInput)))))
-      .child(field("Description", input(this.descInput)))
-      .child(field("Prompt", Textarea.new(this.promptArea).w_full().min_h(160).p(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground)))
-      .child(h_flex().pt(4).gap(8).items_center()
-        .when(this.role?.source === "custom" && this.config.roles.some((r) => r.name === this.roleName) && !this.isNew, (el) => el.child(
-          ["coordinator", "worker", "verifier", "monitor"].includes(this.roleName)
-            ? button("reset", "Reset to default", "danger", (_e, cx) => this.roleAction(cx, ["config", "reset", this.roleName], `${this.roleName} is back to the default`))
-            : button("delete", this.confirmDelete ? "Confirm delete" : "Delete role", "danger", (_e, cx) => { if (!this.confirmDelete) { this.confirmDelete = true; cx.notify(); return; } this.roleAction(cx, ["config", "rm", this.roleName], `${this.roleName} removed`); })))
-        .child(div().flex_1())
-        .when(this.busy, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.working).spin(900)))
-        .child(button("cancel", "Cancel", "plain", () => closeOverlay(props().overlay)))
-        .child(button("save", "Save", "primary", save())));
-  }
-
-  configView(t, meta) {
-    const rows = roleRows(this.config.roles, this.config.harnesses);
-    const openRole = (role) => openOverlay({ mod: "swarm", kind: "dialog", width: 600, height: 640, props: { view: "role", role, swarm: meta?.id ?? null } });
-    const start = h_flex().flex_none().px(10).pt(10).pb(6).gap(6).items_center()
-      .child(Input.new(this.startInput).flex_1().h(30).px(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground))
-      .child(this.starting
-        ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
-        : div().id("start").flex_none().h(30).px(10).rounded(8).bg(this.startInput.value().trim() ? t.solid : t.raised).text_color(this.startInput.value().trim() ? t.solid_foreground : t.dim).text_size(12).font_medium().flex().items_center().cursor_pointer()
-          .hover((s) => s.opacity(0.9)).on_click((_e, cx) => this.startSwarm(cx)).child("Start swarm"));
-    const where = (this.lastCwd ?? home()).replace(home(), "~");
-    const hint = div().px(10).pb(6).text_size(10.5).text_color(t.dim).child(`Starts the coordinator role in its own tab, in ${where} (the last focused terminal's folder). Roles below decide each member's harness, model and prompt.`);
-    const row = (r) => h_flex().id(`role-${r.name}`).px(10).h(30).gap(8).flex_none().rounded(8).items_center().cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_click(() => openRole(r.name))
-      .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(r.name))
-      .child(this.pill(t, r.harness, !r.known ? t.blocked : r.installed ? t.accent : t.working))
-      .when(Boolean(r.model), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(r.model)))
-      .when(!r.installed, (el) => el.child(div().text_size(10.5).text_color(r.known ? t.working : t.blocked).child(r.known ? "not installed" : "unknown harness")))
-      .child(div().flex_1())
-      .child(div().text_size(10.5).text_color(t.dim).child(r.source === "default" ? "default" : "custom"));
-    const add = h_flex().id("role-add").px(10).h(28).gap(8).flex_none().rounded(8).items_center().cursor_pointer().text_size(12).text_color(t.muted)
-      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => openRole(null)).child("+ Add role");
-    return v_flex().flex_1().min_h(0)
-      .child(start).child(hint)
-      .child(div().px(10).pt(6).pb(4).text_size(11).font_medium().text_color(t.dim).child("Roles"))
-      .child(v_flex().id("roles").flex_1().min_h(0).px(4).pb(6).overflow_y_scrollbar()
-        .when(!this.config.loaded, (el) => el.child(div().px(10).text_size(12).text_color(this.config.error ? t.blocked : t.dim).child(this.config.error ?? "loading…")))
-        .children(rows.map(row))
-        .when(this.config.loaded, (el) => el.child(add)))
-      .child(div().px(10).py(6).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim).child("Files: ~/.herdr/swarm/roles/<role>.md · harness table: swarm harnesses"));
+  // Toasts once per member that turns blocked, for the shown swarm.
+  watchBlocked(meta, groups) {
+    const next = {};
+    for (const key of ["active", "needs_you", "standing_by"]) for (const m of groups[key]) next[m.name] = m.status;
+    const names = blockedTransitions(this.prevStatus[meta.id], next);
+    this.prevStatus[meta.id] = next;
+    for (const name of names) {
+      const m = groups.needs_you.find((x) => x.name === name);
+      notify({ title: `@${name} needs approval`, body: `${meta.title}${m?.task ? ` · ${m.task}` : ""}`, level: "warning", action: m?.address ? { name: panes().some((p) => p.terminal === m.address) ? "pane.focus" : "terminal.peek", args: { terminal: m.address } } : undefined });
+    }
   }
 
   // ---------------------------------------------------------------- pieces
 
   pill(t, text, color) {
     return div().flex_none().px(5).h(16).rounded(4).bg(color + "26").text_size(10).font_semibold().text_color(color).flex().items_center().child(text);
+  }
+
+  tag(t, text) {
+    return div().flex_none().px(5).h(16).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).flex().items_center().child(text);
   }
 
   dot(t, name, size = 8) {
@@ -309,10 +247,76 @@ export default class Swarm extends View {
     return tooltip ? el.tooltip(tooltip) : el;
   }
 
+  button(t, id, text, kind, action, small = false) {
+    const h = small ? 24 : 30;
+    const colors = kind === "primary" ? [t.solid, t.solid, t.solid_foreground] : kind === "danger" ? [t.input, t.raised, t.blocked] : kind === "accent" ? [t.accent, t.accent, t.accent_foreground] : [t.input, t.raised, t.foreground];
+    return h_flex().id(id).h(h).px(small ? 8 : 12).flex_none().items_center().rounded(small ? 6 : 8).text_size(small ? 11.5 : 12.5).font_medium().cursor_pointer()
+      .border_1().border_color(colors[0]).bg(colors[1]).text_color(colors[2]).hover((s) => s.opacity(0.88)).on_click(action).child(text);
+  }
+
+  textInput(t, st) {
+    return Input.new(st).h(30).px(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground);
+  }
+
+  field(t, label, el, right = null) {
+    return v_flex().gap(4).child(h_flex().items_center().child(div().text_size(11).text_color(t.dim).child(label)).child(div().flex_1()).when(Boolean(right), (e) => e.child(right))).child(el);
+  }
+
+  check(t, id, on, label, onClick) {
+    return h_flex().id(id).gap(6).items_center().cursor_pointer().on_click(onClick)
+      .child(div().size(14).rounded(3).border_1().border_color(on ? t.accent : t.input).bg(on ? t.accent : t.background).flex().items_center().justify_center()
+        .when(on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(10).text_color(t.accent_foreground))))
+      .child(div().text_size(12).text_color(t.foreground).child(label));
+  }
+
   words(t, text) {
     const parts = splitMentions(text).flatMap((seg) => seg.mention ? [seg] : seg.text.split(/\s+/).filter(Boolean).map((w) => ({ text: w, mention: false })));
     return h_flex().flex_wrap().gap_x(4).gap_y(2).children(parts.map((p) => div().text_color(p.mention ? t.accent : t.foreground).when(p.mention, (el) => el.font_medium()).child(p.text)));
   }
+
+  // ---------------------------------------------------------------- header
+
+  header(t, meta, groups, wide) {
+    const st = swarmStatus(meta, this.now);
+    const members = groups.active.length + groups.needs_you.length + groups.standing_by.length;
+    const idx = this.swarms.findIndex((m) => m.id === meta.id);
+    const active = ACTIVE.has(meta.status);
+    const arrow = (id, glyph, delta) => div().id(id).px(3).rounded(4).text_size(13).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { const n = this.swarms.length; this.pick(this.swarms[(idx + delta + n) % n].id); cx.spawn(async (cx) => { await this.reload(); cx.notify(); }); })
+      .child(glyph);
+    const tab = (id, label) => div().id(`tab-${id}`).px(9).h(22).rounded(6).flex().items_center().text_size(11.5).cursor_pointer()
+      .bg(this.tab === id && this.mainView === "board" ? t.raised : t.chrome + "00").text_color(this.tab === id && this.mainView === "board" ? t.foreground : t.muted)
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { this.tab = id; this.mainView = "board"; localStorage.setItem("swarm.tab", id); if (id === "board") { this.seenAtOpen = this.seen(); this.toEnd(); } if (id === "config") cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); }); cx.notify(); })
+      .child(label);
+    const title = h_flex().id("title").gap(4).items_center().min_w(0).cursor_pointer().hover((s) => s.opacity(0.85))
+      .on_click(() => openOverlay({ mod: "swarm", kind: "popup", width: 360, height: Math.min(400, 60 + this.swarms.length * 44), props: { view: "switch", swarm: meta.id } }))
+      .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(t.foreground).child(meta.title || meta.id))
+      .child(svg("mods/workspace-chrome/chevron-down.svg").size(12).flex_none().text_color(t.dim));
+    return v_flex().flex_none().px(12).pt(10).pb(8).gap(5).border_b(1).border_color(t.border)
+      .child(h_flex().gap(10).items_center()
+        .child(title)
+        .child(h_flex().flex_none().h(20).px(7).gap(5).rounded(10).items_center().bg(t[st.color] + "22")
+          .child(div().size(7).rounded(4).bg(t[st.color]).when(meta.status === "live" && groups.active.length > 0, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
+          .child(div().text_size(10.5).font_medium().text_color(t[st.color]).child(`${st.word} · ${duration(st.since)}`)))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${members} member${members === 1 ? "" : "s"} · —`))
+        .child(div().flex_1())
+        .when(this.swarms.length > 1, (el) => el.child(h_flex().gap(2).items_center().child(arrow("prev", "‹", -1)).child(div().text_size(10.5).text_color(t.dim).child(`${idx + 1}/${this.swarms.length}`)).child(arrow("next", "›", 1))))
+        .when(active, (el) => el.child(this.button(t, "pause", meta.status === "paused" ? "Resume" : "Pause", "plain", (_e, cx) => this.act(cx, [meta.status === "paused" ? "resume" : "pause", "--swarm", meta.id], { title: meta.status === "paused" ? "Swarm resumed" : "Swarm paused" }), true)))
+        .when(active, (el) => el.child(this.button(t, "stop", this.confirm === "stop" ? "Confirm stop" : "Stop swarm", "danger", (_e, cx) => {
+          if (this.confirm !== "stop") { this.confirm = "stop"; cx.notify(); return; }
+          this.confirm = null;
+          this.act(cx, ["stop", "--swarm", meta.id], { title: "Swarm stopped" });
+        }, true)))
+        .when(wide, (el) => el.child(this.button(t, "new", "+ New", "plain", (_e, cx) => { this.mainView = "new"; this.form.folder.set_value(this.lastCwd ?? home()); cx.notify(); }, true))))
+      .when(Boolean(meta.objective) && meta.objective !== meta.title, (el) => el.child(div().text_size(12).text_color(t.muted).truncate().child(meta.objective)))
+      .when(!wide, (el) => el.child(h_flex().pt(2).gap(2).items_center()
+        .child(tab("board", "Board")).child(tab("members", `Members ${members}`)).child(tab("config", "Config")).child(tab("swarms", "Swarms"))
+        .child(div().flex_1())
+        .child(div().id("new-narrow").text_size(11).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click((_e, cx) => { this.mainView = "new"; this.form.folder.set_value(this.lastCwd ?? home()); cx.notify(); }).child("+ New"))));
+  }
+
+  // ---------------------------------------------------------------- board
 
   post(t, p, isNew) {
     const color = KIND_COLOR[p.kind];
@@ -326,10 +330,27 @@ export default class Swarm extends View {
         .child(div().flex_1())
         .child(div().text_size(10.5).text_color(t.dim).child(`#${p.seq} · ${fmtTime(p.at)}`)))
       .child(div().pl(14).text_size(12.5).text_color(dim ? t.muted : t.foreground).child(this.words(t, p.text)))
-      .when(p.undelivered.length > 0, (el) => el.child(div().pl(14).text_size(11).text_color(t.blocked).child(`not delivered to ${p.undelivered.map((n) => "@" + n).join(" ")} (blocked): swarm redeliver`)));
+      .when(p.undelivered.length > 0, (el) => el.child(div().pl(14).text_size(11).text_color(t.blocked).child(`not delivered to ${p.undelivered.map((n) => "@" + n).join(" ")}: swarm redeliver`)));
     if (!isNew) return row;
     return v_flex().flex_none().child(h_flex().px(10).h(18).gap(6).items_center()
       .child(div().flex_1().h(1).bg(t.accent)).child(div().text_size(10).font_semibold().text_color(t.accent).child("New")).child(div().flex_1().h(1).bg(t.accent))).child(row);
+  }
+
+  approval(t, meta, card, member) {
+    const amber = t.blocked;
+    return v_flex().id(`approve-${card.name}`).mx(6).my(4).px(10).py(8).gap(5).rounded(8).flex_none().border_1().border_color(amber + "88").bg(amber + "10")
+      .child(h_flex().gap(6).items_center()
+        .child(this.dot(t, card.name))
+        .child(div().text_size(12).font_medium().text_color(t.foreground).child(`@${card.name}`))
+        .child(this.pill(t, card.kind === "error" ? "ERROR" : "NEEDS APPROVAL", amber))
+        .child(div().flex_1())
+        .child(div().text_size(10.5).text_color(t.dim).child("now")))
+      .child(div().pl(14).text_size(12.5).text_color(t.foreground).child(card.text))
+      .child(h_flex().pl(14).pt(2).gap(6).items_center()
+        .when(card.kind === "blocked", (el) => el
+          .child(this.button(t, `ok-${card.name}`, "Approve", "accent", (_e, cx) => this.act(cx, ["approve", "--swarm", meta.id, "--as", "you", card.name], { title: `@${card.name}` }), true))
+          .child(this.button(t, `no-${card.name}`, "Deny", "plain", (_e, cx) => this.act(cx, ["deny", "--swarm", meta.id, "--as", "you", card.name], { title: `@${card.name}` }), true)))
+        .child(div().id(`pane-${card.name}`).text_size(11.5).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click(() => this.open(member)).child("Open pane")));
   }
 
   boardView(t, meta, groups) {
@@ -337,10 +358,11 @@ export default class Swarm extends View {
     const newAt = firstNew(posts, this.seenAtOpen ?? 0);
     if (posts.length) this.markSeen(posts[posts.length - 1].seq);
     const live = [...groups.active, ...groups.needs_you, ...groups.standing_by];
+    const cards = this.filter ? [] : approvalCards(groups);
     const chips = h_flex().px(10).py(6).gap(4).flex_none().flex_wrap().items_center()
       .children(live.map((m) => this.chip(t, `f-${m.name}`, `@${m.name}`, this.filter === m.name, (_e, cx) => { this.filter = this.filter === m.name ? null : m.name; this.toEnd(); cx.notify(); }, `Posts from or to @${m.name}`)))
       .child(div().flex_1())
-      .child(this.chip(t, "follow", "Follow", this.follow, (_e, cx) => { this.follow = !this.follow; if (this.follow) this.toEnd(); cx.notify(); }, "Keep the newest post in view"));
+      .child(this.chip(t, "follow", this.follow ? "Following" : "Follow", this.follow, (_e, cx) => { this.follow = !this.follow; if (this.follow) this.toEnd(); cx.notify(); }, "Keep the newest post in view"));
     const list = v_flex().id("board").flex_1().min_h(0).px(4).overflow_y_scrollbar().track_scroll(this.scroll)
       .on_scroll_wheel((_e, cx) => {
         cx.timer.after(60, (cx) => {
@@ -351,146 +373,427 @@ export default class Swarm extends View {
       })
       .when(posts.length === 0, (el) => el.child(div().p(16).text_size(12).text_color(t.dim).child(this.filter ? `No posts from or to @${this.filter} yet.` : "No posts yet.")))
       .children(posts.map((p, i) => this.post(t, p, i === newAt)))
+      .children(cards.map((c) => this.approval(t, meta, c, live.find((m) => m.name === c.name))))
       .when(this.board.bad > 0, (el) => el.child(div().px(10).py(4).text_size(10.5).text_color(t.dim).child(`${this.board.bad} unreadable post${this.board.bad === 1 ? "" : "s"}`)));
-    const compose = h_flex().flex_none().h(44).px(8).gap(6).items_center().border_t(1).border_color(t.border)
-      .child(Input.new(this.input).flex_1().h(30).px(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground))
+    const canPost = ACTIVE.has(meta.status);
+    const compose = h_flex().flex_none().h(46).px(8).gap(6).items_center().border_t(1).border_color(t.border)
+      .child(this.textInput(t, this.input).flex_1())
       .child(this.posting
         ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
-        : div().id("send").flex_none().h(30).px(10).rounded(8).bg(this.input.value().trim() ? t.solid : t.raised).text_color(this.input.value().trim() ? t.solid_foreground : t.dim).text_size(12).font_medium().flex().items_center().cursor_pointer()
-          .hover((s) => s.opacity(0.9)).on_click((_e, cx) => this.send(cx)).child("Post"));
+        : this.button(t, "send", "Post", this.input.value().trim() && canPost ? "primary" : "plain", (_e, cx) => this.send(cx)));
     return v_flex().flex_1().min_h(0).child(chips).child(list).child(compose);
   }
 
-  memberRow(t, m, id) {
-    const since = m.since ? duration(this.now - m.since) : null;
-    const word = m.live ? `${WORDS[m.status] ?? m.status ?? "starting"}${since ? ` · ${since}` : ""}` : `retired${since ? ` · ${since} ago` : ""}`;
-    return h_flex().id(`m-${m.name}`).px(10).h(30).gap(8).flex_none().rounded(8).items_center().cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click(() => this.open(m))
-      .on_mouse_down("right", (_e, cx) => {
-        cx.stop_propagation();
-        openOverlay({ mod: "swarm", kind: "popup", width: 200, height: 124, props: { view: "menu", member: m, swarm: id } });
-      })
-      .child(this.dot(t, m.name))
-      .child(div().text_size(12.5).font_medium().text_color(m.live ? t.foreground : t.dim).child(`@${m.name}`))
-      .when(m.role !== "worker", (el) => el.child(this.pill(t, m.role, m.role === "coordinator" ? t.accent : t.muted)))
-      .when(Boolean(m.harness), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(m.harness)))
-      .when(Boolean(m.model), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(m.model)))
-      .child(div().flex_1())
-      .when(m.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
-      .child(div().text_size(10.5).text_color(m.status === "blocked" || m.status === "error" ? t.blocked : t.dim).child(word));
+  // ---------------------------------------------------------------- members
+
+  memberCard(t, m, meta) {
+    const on = this.selected === m.name;
+    const word = m.live ? WORDS[m.status] ?? m.status ?? "starting" : "retired";
+    const color = m.live ? t[STATUS_COLOR[m.status]] ?? t.dim : t.dim;
+    const active = ACTIVE.has(meta.status);
+    const actions = h_flex().pt(6).gap(6).flex_wrap()
+      .child(this.button(t, `open-${m.name}`, "Open pane", "plain", (_e, cx) => { this.open(m); cx.notify(); }, true))
+      .child(this.button(t, `msg-${m.name}`, "Message", "plain", (_e, cx) => { this.input.set_value(`@${m.name} `); this.mainView = "board"; this.tab = "board"; cx.timer.after(50, () => this.input.focus()); cx.notify(); }, true))
+      .when(active && m.role !== "coordinator", (el) => el.child(this.button(t, `restart-${m.name}`, "Restart", "plain", (_e, cx) => this.act(cx, ["restart", "--swarm", meta.id, m.name], { title: `@${m.name}` }), true)))
+      .when(active && m.role !== "coordinator", (el) => el.child(this.button(t, `rm-${m.name}`, this.confirm === `rm-${m.name}` ? "Confirm remove" : "Remove", "danger", (_e, cx) => {
+        if (this.confirm !== `rm-${m.name}`) { this.confirm = `rm-${m.name}`; cx.notify(); return; }
+        this.confirm = null;
+        this.act(cx, ["remove", "--swarm", meta.id, m.name, "--reason", "removed from the Swarm panel"], { title: `@${m.name} removed` });
+      }, true)));
+    return v_flex().id(`m-${m.name}`).mx(6).my(2).px(10).py(7).gap(3).rounded(8).flex_none().cursor_pointer()
+      .bg(on ? t.raised : t.surface + "00").hover((s) => s.bg(on ? t.raised : t.hover))
+      .on_click((_e, cx) => { this.selected = on ? null : m.name; this.confirm = null; cx.notify(); })
+      .child(h_flex().gap(6).items_center()
+        .child(this.dot(t, m.name))
+        .child(div().text_size(12.5).font_medium().text_color(m.live ? t.foreground : t.dim).child(`@${m.name}`))
+        .when(m.role !== "worker", (el) => el.child(this.pill(t, m.role, m.role === "coordinator" ? t.accent : t.muted)))
+        .when(Boolean(m.harness), (el) => el.child(this.tag(t, m.harness)))
+        .when(Boolean(m.model), (el) => el.child(this.tag(t, m.model)))
+        .child(div().flex_1())
+        .when(m.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+        .child(div().text_size(11).text_color(color).child(word)))
+      .child(div().pl(14).text_size(11.5).text_color(t.dim).truncate().child([m.task || (m.live ? null : `retired${m.reason ? `: ${m.reason}` : ""}`), "—"].filter(Boolean).join(" · ")))
+      .when(on, (el) => el.child(actions));
   }
 
   membersView(t, meta, groups) {
     const rows = [];
-    for (const [key, label] of GROUPS) {
+    const liveGroups = [["active", "Active"], ["needs_you", "Needs you"], ["standing_by", "Standing by"]];
+    const liveMembers = liveGroups.flatMap(([k]) => groups[k]);
+    for (const [key, label] of liveGroups) {
       const ms = groups[key];
       if (!ms.length) continue;
-      const folded = key === "retired" && this.foldRetired;
-      rows.push(h_flex().id(`g-${key}`).px(10).pt(10).pb(4).gap(6).items_center().flex_none().text_size(11).font_medium()
-        .when(key === "retired", (el) => el.cursor_pointer().on_click((_e, cx) => { this.foldRetired = !this.foldRetired; cx.notify(); }))
-        .child(div().text_color(key === "needs_you" ? t.blocked : key === "active" ? t.working : t.dim).child(label))
-        .child(div().text_color(t.dim).child(String(ms.length)))
-        .when(key === "retired", (el) => el.child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).text_color(t.dim))));
-      if (!folded) rows.push(...ms.map((m) => this.memberRow(t, m, meta.id)));
+      rows.push(div().px(12).pt(8).pb(2).flex_none().text_size(11).font_medium().text_color(key === "needs_you" ? t.blocked : key === "active" ? t.working : t.dim).child(`${label} ${ms.length}`));
+      rows.push(...ms.map((m) => this.memberCard(t, m, meta)));
     }
-    const total = GROUPS.reduce((n, [k]) => n + groups[k].length, 0);
-    return v_flex().id("members").flex_1().min_h(0).px(4).pb(6).overflow_y_scrollbar()
-      .when(total === 0, (el) => el.child(div().p(16).text_size(12).text_color(t.dim).child("No members yet. The coordinator adds them with: swarm add <name> -- \"<brief>\"")))
+    if (groups.retired.length) {
+      const folded = this.foldRetired ?? true;
+      rows.push(h_flex().id("g-retired").px(12).pt(10).pb(2).gap(6).items_center().flex_none().text_size(11).font_medium().cursor_pointer()
+        .on_click((_e, cx) => { this.foldRetired = !folded; cx.notify(); })
+        .child(div().text_color(t.dim).child(`Retired ${groups.retired.length}`))
+        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).text_color(t.dim)));
+      if (!folded) rows.push(...groups.retired.map((m) => this.memberCard(t, m, meta)));
+    }
+    return v_flex().id("members").flex_1().min_h(0).pb(6).overflow_y_scrollbar()
+      .when(liveMembers.length === 0 && !groups.retired.length, (el) => el.child(div().p(16).text_size(12).text_color(t.dim).child("No members yet. The coordinator adds them, or use + Add member.")))
       .children(rows);
   }
 
-  header(t, meta, groups, wide = false) {
-    const active = groups.active.length;
-    const waiting = groups.standing_by.length;
-    const needs = groups.needs_you.length;
-    const counts = [active && `${active} active`, needs && `${needs} need${needs === 1 ? "s" : ""} you`, waiting && `${waiting} waiting`].filter(Boolean).join(" · ");
-    const idx = this.swarms.findIndex((m) => m.id === meta.id);
-    const tab = (id, label) => div().id(`tab-${id}`).px(9).h(22).rounded(6).flex().items_center().text_size(11.5).cursor_pointer()
-      .bg(this.tab === id ? t.raised : t.chrome + "00").text_color(this.tab === id ? t.foreground : t.muted)
-      .hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => { this.tab = id; localStorage.setItem("swarm.tab", id); if (id === "board") { this.seenAtOpen = this.seen(); this.toEnd(); } if (id === "config") cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); }); cx.notify(); })
-      .child(label);
-    const arrow = (id, glyph, delta) => div().id(id).px(3).rounded(4).text_size(13).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => { const n = this.swarms.length; this.pick(this.swarms[(idx + delta + n) % n].id); cx.spawn(async (cx) => { await this.reload(); cx.notify(); }); })
-      .child(glyph);
-    return v_flex().flex_none().px(10).pt(10).pb(6).gap(6).border_b(1).border_color(t.border)
-      .child(h_flex().gap(8).items_center()
-        .child(div().size(8).flex_none().rounded(4).bg(active ? t.working : meta.status === "done" ? t.done : t.dim).when(active > 0, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
-        .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(meta.title || meta.id).tooltip(meta.id))
-        .when(this.swarms.length > 1, (el) => el.child(h_flex().gap(2).items_center().child(arrow("prev", "‹", -1)).child(div().text_size(10.5).text_color(t.dim).child(`${idx + 1}/${this.swarms.length}`)).child(arrow("next", "›", 1)))))
-      .child(h_flex().gap(8).items_center()
-        .when(!wide, (el) => el.child(h_flex().gap(2).child(tab("board", "Board")).child(tab("members", "Members")).child(tab("config", "Config"))))
+  // ---------------------------------------------------------------- swarms
+
+  swarmsView(t) {
+    const all = terminals();
+    const row = (m) => {
+      const g = groupMembers(all, m.retired ?? [], m.id);
+      const st = swarmStatus(m, this.now);
+      const n = g.active.length + g.needs_you.length + g.standing_by.length;
+      const active = ACTIVE.has(m.status);
+      const on = m.id === this.current;
+      return v_flex().id(`sw-${m.id}`).mx(6).my(2).px(10).py(7).gap(3).rounded(8).flex_none().cursor_pointer()
+        .bg(on ? t.raised : t.surface + "00").hover((s) => s.bg(on ? t.raised : t.hover))
+        .on_click((_e, cx) => { this.pick(m.id); cx.spawn(async (cx) => { await this.reload(); cx.notify(); }); })
+        .child(h_flex().gap(6).items_center()
+          .child(active ? div().size(8).rounded(4).bg(t[st.color]) : div().text_size(11).text_color(t[st.color]).child(m.status === "done" ? "✓" : "■"))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground).child(m.title || m.id))
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${st.word} · ${duration(st.since)}${active ? "" : " ago"}`)))
+        .child(div().pl(14).text_size(11).text_color(t.dim).truncate().child(`${base(m.cwd) || "~"} · ${n} member${n === 1 ? "" : "s"}${g.needs_you.length ? ` · ${g.needs_you.length} blocked` : ""}`))
+        .when(on && active, (el) => el.child(h_flex().pl(14).pt(5).gap(6)
+          .child(this.button(t, `sw-open-${m.id}`, "Open board", "plain", (_e, cx) => { this.mainView = "board"; this.tab = "board"; cx.notify(); }, true))
+          .child(this.button(t, `sw-pause-${m.id}`, m.status === "paused" ? "Resume" : "Pause", "plain", (_e, cx) => this.act(cx, [m.status === "paused" ? "resume" : "pause", "--swarm", m.id], { title: m.title }), true))
+          .child(this.button(t, `sw-stop-${m.id}`, this.confirm === `stop-${m.id}` ? "Confirm stop" : "Stop", "danger", (_e, cx) => {
+            if (this.confirm !== `stop-${m.id}`) { this.confirm = `stop-${m.id}`; cx.notify(); return; }
+            this.confirm = null;
+            this.act(cx, ["stop", "--swarm", m.id], { title: `${m.title} stopped` });
+          }, true))));
+    };
+    const live = this.swarms.filter((m) => ACTIVE.has(m.status));
+    const done = this.swarms.filter((m) => !ACTIVE.has(m.status));
+    return v_flex().id("swarms").flex_1().min_h(0).pb(6).overflow_y_scrollbar()
+      .child(h_flex().px(12).pt(8).pb(2).items_center().child(div().text_size(11).font_medium().text_color(t.working).child(`Active ${live.length}`)).child(div().flex_1())
+        .child(div().id("sw-new").text_size(11).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click((_e, cx) => { this.mainView = "new"; this.form.folder.set_value(this.lastCwd ?? home()); cx.notify(); }).child("+ New")))
+      .when(live.length === 0, (el) => el.child(div().px(16).py(6).text_size(12).text_color(t.dim).child("No running swarm.")))
+      .children(live.map(row))
+      .when(done.length > 0, (el) => el.child(h_flex().px(12).pt(12).pb(2).items_center().child(div().text_size(11).font_medium().text_color(t.dim).child(`Finished ${done.length}`)).child(div().flex_1())
+        .child(div().id("sw-clear").text_size(11).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click((_e, cx) => this.act(cx, ["archive", "--finished"], { title: "Finished swarms cleared" })).child("Clear finished"))))
+      .children(done.map(row))
+      .child(div().px(12).pt(10).text_size(10.5).text_color(t.dim).child("Board history in ~/.herdr/swarms/"));
+  }
+
+  // ---------------------------------------------------------------- new swarm
+
+  newSwarmView(t) {
+    const rows = this.rosterRows() ?? [];
+    const templates = this.config.templates;
+    const setCount = (role, delta) => (_e, cx) => {
+      const next = (this.form.roster ?? rows).map((r) => (r.role === role ? { ...r, count: Math.max(0, Math.min(20, r.count + delta)) } : r));
+      this.form.roster = next;
+      cx.notify();
+    };
+    const rosterRow = (r) => h_flex().px(10).h(34).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(this.dot(t, r.role))
+      .child(div().w(90).text_size(12.5).font_medium().text_color(r.count ? t.foreground : t.dim).child(r.role))
+      .child(this.tag(t, r.harness))
+      .when(Boolean(r.model), (el) => el.child(this.tag(t, r.model)))
+      .child(div().flex_1())
+      .child(this.button(t, `minus-${r.role}`, "−", "plain", setCount(r.role, -1), true))
+      .child(div().w(22).text_center().text_size(12.5).child(String(r.count)))
+      .child(this.button(t, `plus-${r.role}`, "+", "plain", setCount(r.role, 1), true));
+    const total = rows.reduce((n, r) => n + r.count, 0) + 1;
+    return v_flex().id("new").flex_1().min_h(0).overflow_y_scrollbar().px(18).pt(14).pb(16).gap(12)
+      .child(h_flex().items_center().child(div().flex_1().text_size(16).font_semibold().child("New swarm"))
+        .when(Boolean(this.meta()), (el) => el.child(div().id("new-cancel").text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.mainView = "board"; cx.notify(); }).child("Cancel"))))
+      .child(div().text_size(12).text_color(t.muted).child("The coordinator starts first in its own tab, then adds the members from the roster."))
+      .child(this.field(t, "Task", Textarea.new(this.form.task).w_full().min_h(90).p(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground)))
+      .child(this.field(t, "Folder", this.textInput(t, this.form.folder), div().text_size(10.5).text_color(t.dim).child("last focused terminal")))
+      .child(this.field(t, "Template", this.config.loaded
+        ? h_flex().flex_wrap().gap(6).children(templates.map((tp) => this.chip(t, `tp-${tp.name}`, tp.name, this.form.template === tp.name, (_e, cx) => { this.form.template = tp.name; this.form.roster = null; cx.notify(); }, tp.description)))
+        : div().text_size(12).text_color(t.dim).child(this.config.error ?? "loading…")))
+      .child(this.field(t, "Roster", v_flex().rounded(8).border_1().border_color(t.border).bg(t.background)
+        .child(h_flex().px(10).h(30).gap(8).items_center().border_b(1).border_color(t.border)
+          .child(this.dot(t, "coordinator")).child(div().w(90).text_size(12.5).font_medium().child("coordinator")).child(div().flex_1()).child(div().text_size(11).text_color(t.dim).child("always 1")))
+        .children(rows.map(rosterRow))
+        .when(rows.length === 0, (el) => el.child(div().px(10).py(8).text_size(11.5).text_color(t.dim).child("No members in this roster: the coordinator works alone and may add members itself."))),
+        div().id("roles-link").text_size(10.5).text_color(t.accent).cursor_pointer().on_click((_e, cx) => { this.side = "config"; this.tab = "config"; cx.notify(); }).child("Edit roles in Config")))
+      .child(h_flex().gap(16).items_center()
+        .child(this.check(t, "own-tab", this.form.ownTab, "open in its own tab", (_e, cx) => { this.form.ownTab = !this.form.ownTab; cx.notify(); }))
         .child(div().flex_1())
-        .child(div().text_size(10.5).text_color(meta.status === "done" ? t.done : t.dim).truncate().child(meta.status === "done" ? "done" : counts || "no members")));
+        .child(div().text_size(11).text_color(t.dim).child(`${total} member${total === 1 ? "" : "s"}`))
+        .child(this.form.starting
+          ? svg("mods/workspace-chrome/spinner.svg").size(16).text_color(t.working).spin(900)
+          : this.button(t, "start", "Start swarm", this.form.task.value().trim() ? "primary" : "plain", (_e, cx) => this.startSwarm(cx))));
+  }
+
+  // ---------------------------------------------------------------- config
+
+  openEditor(cx, name) {
+    this.closeEditor();
+    const r = name ? this.config.roles.find((x) => x.name === name) : null;
+    const mk = (placeholder, value) => { const st = InputState.new({ placeholder, value: value ?? "" }); st.on("change", (_e, cx) => cx.notify()); return st; };
+    this.editor = {
+      role: name,
+      isNew: !name,
+      name: mk("role name (a-z, 0-9, -, _)", name ?? ""),
+      model: mk("model (empty: the harness default)", r?.model),
+      args: mk("extra launch args", r?.args),
+      desc: mk("one line: what this role does", r?.description),
+      count: mk("1", String(r?.count ?? 1)),
+      prompt: TextareaState.new({ placeholder: "The role prompt. The swarm protocol is appended automatically.", value: r?.prompt ?? "", rows: 7 }),
+      harness: r?.harness ?? "claude",
+      reportsTo: r?.reports_to ?? "coordinator",
+      autoEdits: Boolean(r?.auto_approve_edits),
+      autoShell: Boolean(r?.auto_approve_shell),
+      source: r?.source ?? "custom",
+      busy: false,
+    };
+    this.editor.prompt.on("change", (_e, cx) => cx.notify());
+    this.expanded = name ?? "__new__";
+    cx.timer.after(50, () => (this.editor.isNew ? this.editor.name : this.editor.prompt).focus());
+  }
+
+  closeEditor() {
+    if (!this.editor) return;
+    for (const k of ["name", "model", "args", "desc", "count", "prompt"]) { try { this.editor[k].release(); } catch { /* released */ } }
+    this.editor = null;
+    this.expanded = null;
+  }
+
+  roleEditor(t) {
+    const e = this.editor;
+    const name = e.isNew ? e.name.value().trim() : e.role;
+    const others = this.config.roles.filter((r) => r.name !== name && r.name !== "coordinator").map((r) => r.name);
+    const save = (_ev, cx) => {
+      const json = JSON.stringify({ harness: e.harness, model: e.model.value().trim(), args: e.args.value().trim(), description: e.desc.value().trim(), prompt: e.prompt.value(), count: Number(e.count.value().trim() || 1), reports_to: e.reportsTo, auto_approve_edits: e.autoEdits, auto_approve_shell: e.autoShell });
+      this.act(cx, ["config", "set", name, "--json", json], { title: "Swarm config", done: `${name} saved`, then: () => this.closeEditor() });
+    };
+    return v_flex().mx(6).mb(6).px(10).py(10).gap(10).rounded(8).bg(t.raised).border_1().border_color(t.border)
+      .when(e.isNew, (el) => el.child(this.field(t, "Name", this.textInput(t, e.name))))
+      .child(h_flex().gap(10)
+        .child(div().w(70).child(this.field(t, "Members", this.textInput(t, e.count))))
+        .when(name !== "coordinator", (el) => el.child(div().flex_1().child(this.field(t, "Reports to", h_flex().flex_wrap().gap(4).pt(5)
+          .children(["coordinator", ...others].map((n) => this.chip(t, `rep-${n}`, n, e.reportsTo === n, (_e, cx) => { e.reportsTo = n; cx.notify(); }))))))))
+      .child(this.field(t, "Harness", h_flex().flex_wrap().gap(6).children(this.config.harnesses.map((h) => this.chip(t, `h-${h.name}`, h.installed ? h.name : `${h.name} (not installed)`, e.harness === h.name, (_e, cx) => { e.harness = h.name; cx.notify(); }, h.command)))))
+      .child(h_flex().gap(10).child(div().flex_1().child(this.field(t, "Model", this.textInput(t, e.model)))).child(div().flex_1().child(this.field(t, "Args", this.textInput(t, e.args)))))
+      .child(this.field(t, "Description", this.textInput(t, e.desc)))
+      .child(this.field(t, "Role prompt", Textarea.new(e.prompt).w_full().min_h(110).p(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground), div().text_size(10.5).text_color(t.dim).child(FIELD_VARS)))
+      .child(h_flex().gap(14).items_center()
+        .child(this.check(t, "auto-edits", e.autoEdits, "auto-approve edits", (_e, cx) => { e.autoEdits = !e.autoEdits; cx.notify(); }))
+        .child(this.check(t, "auto-shell", e.autoShell, "auto-approve shell", (_e, cx) => { e.autoShell = !e.autoShell; cx.notify(); })))
+      .child(h_flex().gap(8).items_center()
+        .when(!e.isNew && e.source === "custom", (el) => el.child(["coordinator", "worker", "verifier", "monitor"].includes(e.role)
+          ? this.button(t, "reset", "Reset to default", "danger", (_e, cx) => this.act(cx, ["config", "reset", e.role], { title: "Swarm config", done: `${e.role} is back to the default`, then: () => this.closeEditor() }), true)
+          : this.button(t, "delete", this.confirm === "delete-role" ? "Confirm delete" : "Delete role", "danger", (_e, cx) => { if (this.confirm !== "delete-role") { this.confirm = "delete-role"; cx.notify(); return; } this.confirm = null; this.act(cx, ["config", "rm", e.role], { title: "Swarm config", done: `${e.role} removed`, then: () => this.closeEditor() }); }, true)))
+        .child(div().flex_1())
+        .child(this.button(t, "cancel", "Cancel", "plain", (_e, cx) => { this.closeEditor(); cx.notify(); }, true))
+        .child(this.button(t, "save", "Save", "primary", save, true)));
+  }
+
+  templatesSection(t) {
+    const rows = this.config.templates.map((tp) => {
+      const setCount = (role, delta) => (_e, cx) => {
+        const roster = tp.roster.map((r) => (r.role === role ? { ...r, count: r.count + delta } : r)).filter((r) => r.count > 0);
+        this.act(cx, ["templates", "set", tp.name, "--json", JSON.stringify({ description: tp.description, roster })], { title: `Template ${tp.name}` });
+      };
+      const addRole = (role) => (_e, cx) => this.act(cx, ["templates", "set", tp.name, "--json", JSON.stringify({ description: tp.description, roster: [...tp.roster, { role, count: 1 }] })], { title: `Template ${tp.name}` });
+      const missing = this.config.roles.filter((r) => r.name !== "coordinator" && !tp.roster.some((x) => x.role === r.name)).map((r) => r.name);
+      const on = this.expandedTemplate === tp.name;
+      return v_flex().id(`tp-${tp.name}`).mx(6).my(2).px(10).py(6).gap(4).rounded(8).flex_none().cursor_pointer().hover((s) => s.bg(t.hover)).bg(on ? t.raised : t.surface + "00")
+        .on_click((_e, cx) => { this.expandedTemplate = on ? null : tp.name; cx.notify(); })
+        .child(h_flex().gap(6).items_center()
+          .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(tp.name))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tp.roster.map((r) => `${r.role} ×${r.count}`).join(" · ") || "coordinator only"))
+          .child(div().text_size(10.5).text_color(t.dim).child(tp.source)))
+        .when(on, (el) => el.child(v_flex().pt(4).gap(4)
+          .children(tp.roster.map((r) => h_flex().gap(6).items_center()
+            .child(div().w(90).text_size(12).child(r.role))
+            .child(this.button(t, `tp-minus-${tp.name}-${r.role}`, "−", "plain", setCount(r.role, -1), true))
+            .child(div().w(22).text_center().text_size(12).child(String(r.count)))
+            .child(this.button(t, `tp-plus-${tp.name}-${r.role}`, "+", "plain", setCount(r.role, 1), true))))
+          .when(missing.length > 0, (el) => el.child(h_flex().flex_wrap().gap(4).items_center().child(div().text_size(11).text_color(t.dim).child("add role:"))
+            .children(missing.map((role) => this.chip(t, `tp-add-${tp.name}-${role}`, `+ ${role}`, false, addRole(role))))))
+          .when(tp.source === "custom", (el) => el.child(h_flex().child(this.button(t, `tp-rm-${tp.name}`, this.confirm === `tp-rm-${tp.name}` ? "Confirm delete" : "Delete template", "danger", (_e, cx) => { if (this.confirm !== `tp-rm-${tp.name}`) { this.confirm = `tp-rm-${tp.name}`; cx.notify(); return; } this.confirm = null; this.act(cx, ["templates", "rm", tp.name], { title: `Template ${tp.name} removed` }); }, true))))));
+    });
+    const newRow = this.newTemplate
+      ? h_flex().mx(6).my(2).px(10).h(34).gap(6).items_center()
+        .child(this.textInput(t, this.newTemplate).flex_1())
+        .child(this.button(t, "tp-create", "Create", "primary", (_e, cx) => { const n = this.newTemplate.value().trim(); if (!n) return; this.act(cx, ["templates", "set", n, "--json", JSON.stringify({ description: "", roster: [] })], { title: `Template ${n}`, then: () => { this.newTemplate = null; } }); }, true))
+        .child(this.button(t, "tp-cancel", "Cancel", "plain", (_e, cx) => { this.newTemplate = null; cx.notify(); }, true))
+      : h_flex().id("tp-new").mx(6).px(10).h(28).items_center().rounded(8).cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { this.newTemplate = InputState.new({ placeholder: "template name" }); this.newTemplate.on("change", (_e, cx) => cx.notify()); cx.timer.after(50, () => this.newTemplate?.focus()); cx.notify(); }).child("+ New template");
+    return v_flex().flex_none().child(div().px(12).pt(12).pb(2).text_size(11).font_medium().text_color(t.dim).child("Templates")).children(rows).child(newRow);
+  }
+
+  configView(t) {
+    const rows = roleRows(this.config.roles, this.config.harnesses);
+    const roleRow = (r) => {
+      const on = this.expanded === r.name;
+      return v_flex().flex_none()
+        .child(h_flex().id(`role-${r.name}`).mx(6).my(1).px(10).h(32).gap(8).rounded(8).items_center().cursor_pointer()
+          .bg(on ? t.raised : t.surface + "00").hover((s) => s.bg(on ? t.raised : t.hover))
+          .on_click((_e, cx) => { if (on) this.closeEditor(); else this.openEditor(cx, r.name); cx.notify(); })
+          .child(svg(`mods/workspace-chrome/chevron-${on ? "down" : "right"}.svg`).size(11).text_color(t.dim))
+          .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(r.name))
+          .child(this.pill(t, r.harness, !r.known ? t.blocked : r.installed ? t.accent : t.working))
+          .when(Boolean(r.model), (el) => el.child(this.tag(t, r.model)))
+          .child(div().flex_1())
+          .child(div().text_size(10.5).text_color(t.dim).child(`×${r.count ?? 1} · ${r.source}`)))
+        .when(on && this.editor, (el) => el.child(this.roleEditor(t)));
+    };
+    return v_flex().id("config").flex_1().min_h(0).pb(8).overflow_y_scrollbar()
+      .child(h_flex().px(12).pt(8).pb(2).items_center().child(div().text_size(11).font_medium().text_color(t.dim).child("Roles")).child(div().flex_1())
+        .child(div().id("role-add").text_size(11).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click((_e, cx) => { if (this.expanded === "__new__") this.closeEditor(); else this.openEditor(cx, null); cx.notify(); }).child("+ Add role")))
+      .when(!this.config.loaded, (el) => el.child(div().px(16).text_size(12).text_color(this.config.error ? t.blocked : t.dim).child(this.config.error ?? "loading…")))
+      .when(this.expanded === "__new__" && Boolean(this.editor), (el) => el.child(this.roleEditor(t)))
+      .children(rows.map(roleRow))
+      .when(this.config.loaded, (el) => el.child(this.templatesSection(t)))
+      .child(div().px(12).pt(10).text_size(10.5).text_color(t.dim).child("Files: ~/.herdr/swarm/roles/<role>.md · templates/<name>.json · swarm harnesses"));
+  }
+
+  // ---------------------------------------------------------------- right column / side tabs
+
+  sideTabs(t, meta, groups) {
+    const members = groups.active.length + groups.needs_you.length + groups.standing_by.length;
+    const tab = (id, label) => div().id(`side-${id}`).px(9).h(24).rounded(6).flex().items_center().text_size(11.5).cursor_pointer()
+      .bg(this.side === id ? t.raised : t.chrome + "00").text_color(this.side === id ? t.foreground : t.muted).hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { this.side = id; if (id === "config") cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); }); cx.notify(); }).child(label);
+    return h_flex().flex_none().px(8).h(40).gap(2).items_center().border_b(1).border_color(t.border)
+      .child(tab("members", `Members ${members}`)).child(tab("config", "Config")).child(tab("swarms", "Swarms"))
+      .child(div().flex_1())
+      .when(meta && ACTIVE.has(meta.status), (el) => el.child(this.button(t, "add-member", "+ Add member", "plain", () => openOverlay({ mod: "swarm", kind: "dialog", width: 560, height: 520, props: { view: "add", swarm: meta.id } }), true)));
+  }
+
+  sideBody(t, meta, groups) {
+    if (this.side === "config") return this.configView(t);
+    if (this.side === "swarms") return this.swarmsView(t);
+    return meta ? this.membersView(t, meta, groups) : div().p(16).text_size(12).text_color(t.dim).child("No swarm yet.");
+  }
+
+  // ---------------------------------------------------------------- dialogs and small views
+
+  initAdd(cx) {
+    this.add = {
+      name: InputState.new({ placeholder: "name (a-z, 0-9, -, _)" }),
+      model: InputState.new({ placeholder: "model (empty: the role's)" }),
+      brief: TextareaState.new({ placeholder: "Goal, the files it owns, the files it must not touch, what done means, the verify command, the other members' names.", rows: 8 }),
+      role: "worker",
+      harness: null,
+      busy: false,
+    };
+    for (const st of [this.add.name, this.add.model, this.add.brief]) st.on("change", (_e, cx) => cx.notify());
+    cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); cx.timer.after(50, () => this.add.name.focus()); });
+  }
+
+  addView(t) {
+    const a = this.add;
+    const id = props()?.swarm;
+    const roles = this.config.roles.filter((r) => r.name !== "coordinator");
+    const submit = (_e, cx) => {
+      const name = a.name.value().trim();
+      const brief = a.brief.value().trim();
+      if (!name || !brief || a.busy) return;
+      a.busy = true;
+      const args = ["add", "--swarm", id, name, "--role", a.role, ...(a.harness ? ["--harness", a.harness] : []), ...(a.model.value().trim() ? ["--model", a.model.value().trim()] : []), "--", brief];
+      cx.spawn(async (cx) => {
+        try {
+          const r = await this.cli(args);
+          if (r.code !== 0) notify({ title: "Swarm: could not add", body: (r.stderr || r.stdout).trim(), level: "error" });
+          else { notify({ title: "Member added", body: r.stdout.trim(), level: "success" }); closeOverlay(props().overlay); }
+        } catch (e) { notify({ title: "Swarm: could not add", body: String(e.message ?? e), level: "error" }); }
+        a.busy = false;
+        cx.notify();
+      });
+    };
+    return v_flex().id("add").track_focus(this.handle).w_full().min_h(0).p(18).gap(12).bg(t.popover).text_color(t.foreground)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
+      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child("Add member")).child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(h_flex().gap(10).child(div().flex_1().child(this.field(t, "Name", this.textInput(t, a.name)))).child(div().flex_1().child(this.field(t, "Model override", this.textInput(t, a.model)))))
+      .child(this.field(t, "Role", this.config.loaded
+        ? h_flex().flex_wrap().gap(6).children(roles.map((r) => this.chip(t, `ar-${r.name}`, `${r.name} · ${r.harness}`, a.role === r.name, (_e, cx) => { a.role = r.name; cx.notify(); }, r.description)))
+        : div().text_size(12).text_color(t.dim).child(this.config.error ?? "loading…")))
+      .child(this.field(t, "Harness override", h_flex().flex_wrap().gap(6)
+        .child(this.chip(t, "ah-role", "role default", a.harness === null, (_e, cx) => { a.harness = null; cx.notify(); }))
+        .children(this.config.harnesses.map((h) => this.chip(t, `ah-${h.name}`, h.name, a.harness === h.name, (_e, cx) => { a.harness = h.name; cx.notify(); }, h.command)))))
+      .child(this.field(t, "Brief", Textarea.new(a.brief).w_full().min_h(140).p(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground)))
+      .child(h_flex().gap(8).items_center().child(div().flex_1())
+        .when(a.busy, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.working).spin(900)))
+        .child(this.button(t, "add-cancel", "Cancel", "plain", () => closeOverlay(props().overlay)))
+        .child(this.button(t, "add-go", "Add", "primary", submit)));
+  }
+
+  switchView(t) {
+    const p = props() ?? {};
+    const all = terminals();
+    return v_flex().w_full().p(5).bg(t.popover).text_size(12.5)
+      .child(div().px(9).pt(4).pb(5).text_size(11).text_color(t.dim).child("Swarms"))
+      .children(this.swarmsFor(p).map((m) => {
+        const g = groupMembers(all, m.retired ?? [], m.id);
+        const st = swarmStatus(m, Date.now());
+        return h_flex().id(`pick-${m.id}`).h(38).px(9).gap(8).rounded(7).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+          .when(m.id === p.swarm, (el) => el.bg(t.raised))
+          .on_click(() => { setShared("swarm.pick", m.id); closeOverlay(p.overlay); })
+          .child(div().size(8).rounded(4).bg(t[st.color]))
+          .child(v_flex().flex_1().min_w(0).child(div().truncate().text_color(t.foreground).child(m.title || m.id)).child(div().text_size(10.5).text_color(t.dim).child(`${st.word} · ${g.active.length + g.needs_you.length + g.standing_by.length} members`)));
+      }));
+  }
+
+  // The popup copy has no swarm list of its own: read swarm.json files synchronously is not possible, so the pane publishes them.
+  swarmsFor() { return shared("swarm.list") ?? []; }
+
+  sidebarView(t) {
+    const all = terminals();
+    const list = (shared("swarm.list") ?? []).filter((m) => ACTIVE.has(m.status));
+    let active = 0; let blocked = 0;
+    for (const m of list) { const g = groupMembers(all, m.retired ?? [], m.id); active += g.active.length; blocked += g.needs_you.length; }
+    return h_flex().id("swarm-side").size_full().px(10).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => cx.spawn(async () => { try { await this.cli(["open", "--tab"]); } catch (e) { notify({ title: "Swarm", body: String(e.message ?? e), level: "error" }); } }))
+      .child(svg("mods/swarm/icon.svg").size(14).flex_none().text_color(t.muted))
+      .child(div().text_size(12.5).font_medium().text_color(t.foreground).child("Swarm"))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(list.length ? `${list.length} active` : "no swarm"))
+      .when(blocked > 0, (el) => el.child(this.pill(t, `${blocked} blocked`, t.blocked)))
+      .when(blocked === 0 && active > 0, (el) => el.child(div().text_size(11).text_color(t.working).child(`${active} working`)));
   }
 
   empty(t) {
-    return v_flex().w_full().items_center().justify_center().gap(8).p(20).bg(t.surface).text_color(t.foreground)
-      .child(svg("mods/swarm/icon.svg").size(28).text_color(t.dim))
+    return v_flex().w_full().items_center().justify_center().gap(6).p(16)
+      .child(svg("mods/swarm/icon.svg").size(24).text_color(t.dim))
       .child(div().text_size(13).font_semibold().child("No swarm yet"))
-      .child(div().text_size(12).text_color(t.muted).text_center().child("In a Claude Code session inside Herdr, type /swarm <task>."))
-      .child(div().text_size(11).text_color(t.dim).text_center().child("The coordinator and its workers show up here with a live board."));
+      .child(div().text_size(12).text_color(t.muted).text_center().child("Describe a task below, or type /swarm <task> in a Claude Code session inside Herdr."));
   }
 
-  menu(t) {
-    const { member: m, swarm: id, overlay } = props() ?? {};
-    const item = (iid, label, color, action) => h_flex().id(iid).h(30).px(9).gap(8).rounded(7).items_center().text_size(12.5).cursor_pointer()
-      .text_color(color ?? t.foreground).hover((s) => s.bg(t.hover)).on_click(action).child(label);
-    return v_flex().w_full().p(5).bg(t.popover).text_size(12.8).track_focus(this.handle)
-      .child(div().px(9).pt(4).pb(5).text_size(11).text_color(t.dim).truncate().child(`@${m?.name ?? "?"} · ${m?.role ?? ""}${m?.address ? ` · ${m.address}` : ""}`))
-      .when(Boolean(m?.live), (el) => el.child(item("mi-open", "Open terminal", null, () => { this.open(m); closeOverlay(overlay); })))
-      .child(item("mi-msg", "Message", null, () => { setShared("swarm.compose", { swarm: id, text: `@${m?.name} ` }); closeOverlay(overlay); }))
-      .when(Boolean(m?.live) && m?.role !== "coordinator", (el) => el.child(item("mi-retire", this.confirmRetire ? "Confirm: end its terminal" : "Retire…", t.blocked, (_e, cx) => {
-        if (!this.confirmRetire) { this.confirmRetire = true; cx.notify(); return; }
-        setShared("swarm.retire", { swarm: id, name: m.name });
-        closeOverlay(overlay);
-      })));
-  }
+  // ---------------------------------------------------------------- render
 
   render(cx) {
     const t = theme();
-    if (props()?.view === "menu") return this.menu(t);
-    if (props()?.view === "role") return this.roleView(t);
-    // A mod pane has no cwd of its own: remember the last terminal that had focus.
+    const view = props()?.view;
+    if (view === "add") return this.addView(t);
+    if (view === "switch") return this.switchView(t);
+    if (view === "sidebar") return this.sidebarView(t);
     const fc = focused()?.cwd;
     if (fc) this.lastCwd = fc;
-    const meta = this.swarms.find((m) => m.id === this.current);
-    // A "Message" pick in the popup lands in this copy's compose field.
-    const compose = shared("swarm.compose");
-    if (compose && meta && compose.swarm === meta.id) {
-      setShared("swarm.compose", null);
-      this.input.set_value(compose.text);
-      this.tab = "board";
-      cx.timer.after(50, () => this.input.focus());
-    }
-    // A "Retire" confirmed in the popup runs here: the popup's own tasks die with it.
-    const retire = shared("swarm.retire");
-    if (retire && meta && retire.swarm === meta.id) {
-      setShared("swarm.retire", null);
-      this.retire(cx, meta.id, retire.name);
-    }
+    // Other copies (popup, sidebar) read the swarm list this copy keeps.
+    const published = shared("swarm.list");
+    if (!published || published.length !== this.swarms.length || published.some((m, i) => m.id !== this.swarms[i]?.id || m.status !== this.swarms[i]?.status)) setShared("swarm.list", this.swarms.map((m) => ({ id: m.id, title: m.title, status: m.status, created: m.created, finished: m.finished, retired: m.retired ?? [] })));
+    const picked = shared("swarm.pick");
+    if (picked && picked !== this.current && this.swarms.some((m) => m.id === picked)) { setShared("swarm.pick", null); this.pick(picked); cx.spawn(async (cx) => { await this.reload(); cx.notify(); }); }
     const root = v_flex().id("root").size_full().min_h(0).bg(t.surface).text_color(t.foreground)
       .on_size_change((size, cx) => { const w = Math.round(size.width); if (w !== this.width) { this.width = w; cx.notify(); } });
     const wide = (this.width ?? 0) >= WIDE;
-    if (!meta) return root.child(v_flex().flex_1().min_h(0).child(div().flex_none().child(this.empty(t))).child(this.configView(t, null)));
-    const groups = groupMembers(terminals(), meta.retired ?? [], meta.id);
+    const meta = this.meta();
+    const groups = meta ? groupMembers(terminals(), meta.retired ?? [], meta.id) : { active: [], needs_you: [], standing_by: [], retired: [] };
+    if (meta) this.watchBlocked(meta, groups);
+    const showNew = this.mainView === "new" || !meta;
+    const main = showNew ? v_flex().flex_1().min_h(0).when(!meta, (el) => el.child(this.empty(t))).child(this.newSwarmView(t)) : this.boardView(t, meta, groups);
     if (wide) {
-      // A tab's width: the board beside the members, config under them.
       return root
-        .child(this.header(t, meta, groups, true))
+        .when(Boolean(meta), (el) => el.child(this.header(t, meta, groups, true)))
         .child(h_flex().flex_1().min_h(0).items_start()
-          .child(v_flex().flex_1().h_full().min_w(0).min_h(0).child(this.boardView(t, meta, groups)))
+          .child(v_flex().flex_1().h_full().min_w(0).min_h(0).child(main))
           .child(div().w(1).h_full().flex_none().bg(t.border))
-          .child(v_flex().w(360).h_full().flex_none().min_h(0)
-            .child(div().px(10).pt(8).text_size(11).font_medium().text_color(t.dim).child("Members"))
-            .child(v_flex().flex_1().min_h(0).child(this.membersView(t, meta, groups)))
-            .child(div().h(1).flex_none().bg(t.border))
-            .child(div().px(10).pt(8).text_size(11).font_medium().text_color(t.dim).child("Config"))
-            .child(v_flex().flex_1().min_h(0).child(this.configView(t, meta)))));
+          .child(v_flex().w(SIDE).h_full().flex_none().min_h(0).child(this.sideTabs(t, meta, groups)).child(this.sideBody(t, meta, groups))));
     }
-    return root
-      .child(this.header(t, meta, groups, false))
-      .child(this.tab === "members" ? this.membersView(t, meta, groups) : this.tab === "config" ? this.configView(t, meta) : this.boardView(t, meta, groups));
+    if (showNew) return root.when(Boolean(meta), (el) => el.child(this.header(t, meta, groups, false))).child(main);
+    const body = this.tab === "members" ? this.membersView(t, meta, groups) : this.tab === "config" ? this.configView(t) : this.tab === "swarms" ? this.swarmsView(t) : this.boardView(t, meta, groups);
+    return root.child(this.header(t, meta, groups, false))
+      .when(this.tab === "members" && ACTIVE.has(meta.status), (el) => el.child(h_flex().px(8).h(34).items_center().border_b(1).border_color(t.border).child(div().flex_1()).child(this.button(t, "add-member-n", "+ Add member", "plain", () => openOverlay({ mod: "swarm", kind: "dialog", width: 560, height: 520, props: { view: "add", swarm: meta.id } }), true))))
+      .child(body);
   }
 }

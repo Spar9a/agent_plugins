@@ -674,16 +674,19 @@ function cmdStart(pos, flags) {
   writeMeta(id, fresh);
   if (sent === false) process.stderr.write(`swarm: the task was NOT delivered to the coordinator (${reason ?? "unknown reason"}); hc read ${address}\n`);
   const lines = [`${id}`, `coordinator: ${address} (${harnessName}${model ? `, ${model}` : ""})`];
-  const kept = herdrApp(["do", "terminal.keep", JSON.stringify({ terminal: address, place: "tab" })]);
-  if (kept && !kept.error) {
+  const kept = flags["no-tab"] ? null : herdrApp(["do", "terminal.keep", JSON.stringify({ terminal: address, place: "tab" })]);
+  if (flags["no-tab"]) {
+    lines.push(`running in hc without a pane; show it with: herdr-app do terminal.keep --terminal ${address} --place tab`);
+  } else if (kept && !kept.error) {
     // terminal.keep acknowledges before the tab exists: find the coordinator's tab and pane.
     let found = null;
     for (let i = 0; i < 25 && !found; i++) {
-      for (const sp of herdrApp(["ls"])?.spaces ?? []) for (const tb of sp.tabs ?? []) for (const x of tb.terminals ?? []) if (x.terminal === address) found = { tab: tb.id, pane: x.pane };
+      for (const sp of herdrApp(["ls"])?.spaces ?? []) for (const tb of sp.tabs ?? []) for (const x of tb.terminals ?? []) if (x.terminal === address) found = { tab: tb.id, pane: x.pane, space: sp.id };
       if (!found) sleep(200);
     }
     if (found?.tab) herdrApp(["do", "tab.rename", JSON.stringify({ id: found.tab, name: `Swarm: ${title}` })]);
-    const hub = findSwarmTab();
+    // The management tab counts when it is in the coordinator's own space.
+    const hub = findSwarmTab(found?.space ?? null);
     if (hub?.tab) {
       lines.push("shown as a Herdr tab; the Swarm tab has the board");
     } else if (found?.pane) {
@@ -969,11 +972,11 @@ function herdrApp(args) {
 }
 
 /** The management tab: a tab named "Swarm" with no terminals in the shown space. */
-function findSwarmTab() {
+function findSwarmTab(spaceId = null) {
   const ls = herdrApp(["ls"]);
   if (!ls) return null;
   const spaces = ls.spaces ?? [];
-  const shown = spaces.find((s) => s.active) ?? spaces[0];
+  const shown = (spaceId && spaces.find((s) => s.id === spaceId)) || spaces.find((s) => s.active) || spaces[0];
   const tab = (shown?.tabs ?? []).find((t) => t.name === "Swarm" && (t.terminals ?? []).length === 0);
   return tab ? { tab: tab.id, space: shown.id } : ls ? { tab: null, space: shown?.id ?? null } : null;
 }
@@ -1017,7 +1020,7 @@ function cmdProtocol(pos, flags) {
 const HELP = `swarm: a coordinator, parallel workers and a live @mention board on herdr-core terminals
 
   swarm new "<title>" [--cwd DIR]                 start a swarm; this terminal becomes @coordinator
-  swarm start "<task>" [--template T | --roster "worker=2,verifier=1"] [--title T] [--cwd DIR] [--harness H] [--model M]
+  swarm start "<task>" [--template T | --roster "worker=2,verifier=1"] [--title T] [--cwd DIR] [--harness H] [--model M] [--no-tab]
                                                   start a swarm, launch the coordinator; the roster tells it whom to add
   swarm templates [set <name> --json '{…}' | rm <name>]   rosters: feature-team, pair, solo, yours
   swarm add <name> [--role ROLE] [--harness H] [--model M] [--args "…"] [--cwd DIR] -- "<brief>"
