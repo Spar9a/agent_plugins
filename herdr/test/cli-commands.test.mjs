@@ -445,3 +445,107 @@ test("start does not split a panel when a Swarm tab already exists", () => {
   assert.ok(calls.includes("terminal.keep") && calls.includes("tab.rename") && !calls.includes("pane.split"), calls.join(","));
   assert.match(r.stdout, /Swarm tab/);
 });
+
+// ---- lifecycle
+const live = (id, extra = []) => [
+  { address: "t1", labels: { swarm: id, "swarm.name": "coordinator", "swarm.role": "coordinator", "swarm.harness": "claude" }, state: "live", status: { state: "working", msg: "planning" } },
+  { address: "t2", name: "parser", labels: { swarm: id, "swarm.name": "parser", "swarm.role": "worker", "swarm.harness": "claude" }, state: "live", status: { state: "blocked", msg: "Wants to run make migrate" } },
+  { address: "t3", name: "docs", labels: { swarm: id, "swarm.name": "docs", "swarm.role": "worker", "swarm.harness": "codex" }, state: "live", status: { state: "working", msg: "writing README" } },
+  ...extra,
+];
+const acts = (names) => hcLog().filter((a) => names.includes(a[0])).map((a) => [a[0], a[1], ...(a[0] === "keys" ? a.slice(2) : [])]);
+
+test("add records the member in the registry", () => {
+  const id = newSwarm();
+  swarm(["add", "parser", "--", "Own parse.js"]);
+  const m = readJson(id).members.parser;
+  assert.deepEqual([m.role, m.harness, m.brief, m.reports_to, m.address, m.cwd], ["worker", "claude", "Own parse.js", "coordinator", "t11", tmp]);
+  assert.equal(readJson(id).objective, "Date utils");
+});
+
+test("members --json carries the current task", () => {
+  const id = newSwarm();
+  setState({ terminals: live(id) });
+  const ms = JSON.parse(swarm(["members", "--json"]).stdout);
+  assert.equal(ms.find((m) => m.name === "parser").task, "Wants to run make migrate");
+});
+
+test("stop ends members then the coordinator and marks the swarm stopped", () => {
+  const id = newSwarm();
+  setState({ terminals: live(id) });
+  const r = swarm(["stop"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(acts(["kill"]), [["kill", "t2"], ["kill", "t3"], ["kill", "t1"]]);
+  assert.equal(readJson(id).status, "stopped");
+  assert.ok(readJson(id).finished > 0);
+  assert.equal(posts(id).at(-1).kind, "system");
+});
+
+test("pause interrupts working members and holds posts; resume delivers them", () => {
+  const id = newSwarm();
+  setState({ terminals: live(id) });
+  const r = swarm(["pause"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readJson(id).status, "paused");
+  assert.deepEqual(acts(["interrupt"]), [["interrupt", "t3"]], "only working members are interrupted, never a blocked one");
+  const p = swarm(["post", "@docs hold this"]);
+  assert.equal(p.status, 0, p.stderr);
+  const held = posts(id).at(-1);
+  assert.deepEqual([held.delivered, held.undelivered], [[], ["docs"]]);
+  assert.ok(!hcLog().some((a) => a[0] === "send"), "nothing sent while paused");
+  const rs = swarm(["resume"]);
+  assert.equal(rs.status, 0, rs.stderr);
+  assert.equal(readJson(id).status, "live");
+  assert.ok(hcLog().some((a) => a[0] === "send" && a[1] === "t3"), "resume redelivers");
+  assert.deepEqual(posts(id).find((x) => x.seq === held.seq).delivered, ["docs"]);
+});
+
+test("restart relaunches a member from the registry with the same brief", () => {
+  const id = newSwarm();
+  swarm(["add", "parser", "--model", "opus", "--", "Own parse.js"]);
+  const before = readJson(id).members.parser.address;
+  const st = JSON.parse(fs.readFileSync(state, "utf8"));
+  st.terminals.push({ address: before, name: "parser", labels: { swarm: id, "swarm.name": "parser", "swarm.role": "worker", "swarm.harness": "claude" }, state: "live", status: { state: "error" } });
+  setState(st);
+  const r = swarm(["restart", "parser"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(acts(["kill"]).some((a) => a[1] === before));
+  const runs = hcLog().filter((a) => a[0] === "run");
+  assert.equal(runs.length, 2);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  assert.ok(last.template.task.endsWith("Own parse.js"));
+  assert.match(last.template.content, /--model opus/);
+  const after = readJson(id).members.parser.address;
+  assert.notEqual(after, before);
+  assert.equal(swarm(["restart", "ghost"]).status, 2);
+});
+
+test("approve and deny press the harness's keys on a blocked member only", () => {
+  const id = newSwarm();
+  setState({ terminals: live(id) });
+  const a = swarm(["approve", "parser"]);
+  assert.equal(a.status, 0, a.stderr);
+  assert.deepEqual(acts(["keys"]), [["keys", "t2", "enter"]]);
+  assert.equal(posts(id).at(-1).kind, "system");
+  const d = swarm(["deny", "parser"]);
+  assert.equal(d.status, 0, d.stderr);
+  assert.deepEqual(acts(["keys"]).at(-1), ["keys", "t2", "esc"]);
+  const notBlocked = swarm(["approve", "docs"]);
+  assert.equal(notBlocked.status, 2);
+  assert.match(notBlocked.stderr, /not blocked/);
+  assert.equal(acts(["keys"]).length, 2);
+  setState({ terminals: live(id).map((t) => (t.address === "t3" ? { ...t, status: { state: "blocked" } } : t)) });
+  swarm(["approve", "docs"]);
+  assert.deepEqual(acts(["keys"]).at(-1), ["keys", "t3", "y"]);
+});
+
+test("archive hides finished swarms from ls unless --all", () => {
+  const a = newSwarm();
+  swarm(["done", "--swarm", a]);
+  const r = swarm(["archive", "--finished"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readJson(a).archived, true);
+  assert.deepEqual(JSON.parse(swarm(["ls", "--json"]).stdout).map((m) => m.id), []);
+  const all = JSON.parse(swarm(["ls", "--all", "--json"]).stdout);
+  assert.deepEqual(Object.keys(all[0]).sort(), ["archived", "created", "cwd", "finished", "id", "members", "objective", "status", "template", "title"]);
+});

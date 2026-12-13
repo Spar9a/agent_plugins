@@ -54,6 +54,7 @@ switch (cmd) {
     save(); out({ address, name, template: template?.name ?? null, first_message: { sent: !state.firstMessageFails } }); break;
   }
   case "label": { const t = find(plain[0]); if (t) { t.labels ??= {}; for (const kv of plain.slice(1)) { const [k, v] = kv.split(/=(.*)/s); if (v === "") delete t.labels[k]; else t.labels[k] = v; } save(); } out({}); break; }
+  case "keys": case "interrupt": { out({ ok: true }); break; }
   case "kill": case "rm": { const t = find(plain[0]); if (t && cmd === "rm") state.terminals = state.terminals.filter((x) => x !== t); if (t && cmd === "kill") t.state = "finished"; save(); out({}); break; }
   default: process.stderr.write(`fake hc: unknown ${cmd}\n`); process.exit(1);
 }

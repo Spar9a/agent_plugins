@@ -130,17 +130,19 @@ const BUILTIN_HARNESSES = {
   claude: {
     command: "claude",
     modelFlag: "--model M",
+    autoEditsArgs: "--permission-mode acceptEdits", autoShellArgs: '--allowedTools "Bash(*)"', approveKeys: ["enter"], denyKeys: ["esc"],
     workerArgs: '--allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"',
     coordinatorArgs: '--allowedTools "Bash(swarm new:*) Bash(swarm add:*) Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm retire:*) Bash(swarm done:*) Bash(swarm open:*) Bash(swarm redeliver:*) Bash(swarm protocol:*) Bash(hc wait:*) Bash(hc read:*) Bash(hc get:*) Bash(hc ls:*)"',
   },
   codex: {
     command: "codex --no-daemon",
     modelFlag: "-m M",
+    autoEditsArgs: "", autoShellArgs: "", approveKeys: ["y"], denyKeys: ["n"],
     // hc's command parser strips double quotes, so the TOML array is single-quoted whole.
     workerArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr"]'`,
     coordinatorArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr","<home>/.config/herdr-core"]'`,
   },
-  pi: { command: "pi", modelFlag: "--model M", workerArgs: "", coordinatorArgs: "" },
+  pi: { command: "pi", modelFlag: "--model M", workerArgs: "", coordinatorArgs: "", autoEditsArgs: "", autoShellArgs: "", approveKeys: ["y"], denyKeys: ["n"] },
   opencode: {
     binary: "opencode",
     command: `env OPENCODE_CONFIG_CONTENT='{"permission":{"bash":{"swarm *":"allow"}}}' opencode`,
@@ -148,9 +150,10 @@ const BUILTIN_HARNESSES = {
     workerArgs: "",
     coordinatorArgs: "",
     coordinatorCommand: `env OPENCODE_CONFIG_CONTENT='{"permission":{"bash":{"swarm *":"allow","hc *":"allow"}}}' opencode`,
+    autoEditsArgs: "", autoShellArgs: "", approveKeys: ["enter"], denyKeys: ["esc"],
   },
-  "cursor-agent": { command: "cursor-agent", modelFlag: "--model M", workerArgs: "-f", coordinatorArgs: "-f" },
-  goose: { command: "goose session", modelFlag: "env:GOOSE_MODEL", workerArgs: "", coordinatorArgs: "" },
+  "cursor-agent": { command: "cursor-agent", modelFlag: "--model M", workerArgs: "-f", coordinatorArgs: "-f", autoEditsArgs: "", autoShellArgs: "-f", approveKeys: ["y"], denyKeys: ["n"] },
+  goose: { command: "goose session", modelFlag: "env:GOOSE_MODEL", workerArgs: "", coordinatorArgs: "", autoEditsArgs: "", autoShellArgs: "", approveKeys: ["y"], denyKeys: ["n"] },
 };
 
 const BUILTIN_ROLES = {
@@ -258,7 +261,7 @@ function currentSwarm(flags) {
   if (flags.swarm) return String(flags.swarm);
   if (process.env.SWARM_ID) return process.env.SWARM_ID;
   if (myTerminal()) return selfTerminal()?.labels?.swarm ?? null;
-  return listSwarms().find((m) => m.status === "live")?.id ?? null;
+  return listSwarms().find((m) => m.status === "live" || m.status === "paused")?.id ?? null;
 }
 
 function requireSwarm(flags) {
@@ -269,7 +272,7 @@ function requireSwarm(flags) {
 
 function toMember(t) {
   const l = t.labels ?? {};
-  return { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, harness: l["swarm.harness"] ?? null, address: t.address, status: statusWord(t) ?? null, since: t.status_ms ?? null, live: true };
+  return { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, harness: l["swarm.harness"] ?? null, address: t.address, status: statusWord(t) ?? null, task: typeof t.status === "object" ? t.status?.msg ?? null : null, since: t.status_ms ?? null, live: true };
 }
 
 /** `hc ls` is a summary without labels; `hc get` has labels and the status object. */
@@ -282,8 +285,16 @@ function liveMembers(id) {
 
 function allMembers(id) {
   const live = liveMembers(id);
-  const retired = (readMeta(id).retired ?? []).filter((x) => !live.some((m) => m.name === x.name)).map((x) => ({ ...x, model: x.model ?? null, status: null, since: x.at ?? null, live: false }));
-  return [...live, ...retired].map((m) => ({ ...m, state: memberState(m.status, m.live) }));
+  const meta = readMeta(id);
+  const retired = (meta.retired ?? []).filter((x) => !live.some((m) => m.name === x.name)).map((x) => ({ ...x, model: x.model ?? null, status: null, task: null, since: x.at ?? null, live: false }));
+  return [...live, ...retired].map((m) => ({ ...m, reports_to: meta.members?.[m.name]?.reports_to ?? (m.role === "coordinator" ? null : "coordinator"), state: memberState(m.status, m.live) }));
+}
+
+function updateMeta(id, fn) {
+  const meta = readMeta(id);
+  fn(meta);
+  writeMeta(id, meta);
+  return meta;
 }
 
 /** Who the caller posts as: --as, else its own swarm.name label. "you" is a person at a plain
@@ -342,7 +353,9 @@ function post(id, { from, text, kind, to, delivered: preDelivered, undelivered: 
     skip = r.skip;
     const delivered = [];
     const undelivered = [];
+    const paused = readMeta(id).status === "paused";
     for (const m of r.deliver) {
+      if (paused) { undelivered.push(m.name); continue; }
       const sent = hc(["send", m.address, deliveryText(m.name, p.seq, from, text)]);
       (sent.ok ? delivered : undelivered).push(m.name);
     }
@@ -448,7 +461,7 @@ function createSwarm(title, cwd, coordinator) {
   const id = swarmId(title);
   if (fs.existsSync(metaPath(id))) throw new Usage(`swarm ${id} already exists; wait a second or pick another title`);
   fs.mkdirSync(dir(id), { recursive: true });
-  const meta = { id, title, created: Date.now(), cwd, coordinator, status: "live", retired: [] };
+  const meta = { id, title, objective: title, created: Date.now(), finished: null, cwd, coordinator, status: "live", template: null, roster: [], members: {}, retired: [], archived: false };
   writeMeta(id, meta);
   fs.writeFileSync(boardPath(id), "");
   if (coordinator) {
@@ -559,6 +572,7 @@ function cmdAdd(pos, flags, brief) {
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
   const task = `You are @${name} in swarm "${meta.title}" (${id}).\n\n## Your brief\n\n${brief}`;
   const { address, sent, reason } = launchMember({ id, title: meta.title, name, role, kind: "worker", harnessName, model, args, cwd, task, labels });
+  updateMeta(id, (m) => { m.members = m.members ?? {}; m.members[name] = { role, harness: harnessName, model, args, brief, cwd, reports_to: def.reports_to || "coordinator", address, started: Date.now() }; });
   if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}, resolve it, then swarm redeliver\n`);
   post(id, { from: selfName(id, flags), text: brief, kind: "assign", to: [name], delivered: sent === false ? [] : [name], undelivered: sent === false ? [name] : [], skipDelivery: true });
   return `@${name} started as ${address} (${role}, ${harnessName}${model ? `, ${model}` : ""})`;
@@ -581,6 +595,7 @@ function cmdStart(pos, flags) {
   assertNoBypass(launchCommand(h, { model, args, kind: "coordinator", home: os.homedir() }), "the coordinator launch command");
   const meta = createSwarm(title, cwd, null);
   const id = meta.id;
+  updateMeta(id, (m) => { m.objective = task; });
   systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
   const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new. The person's task follows.\n\n## Task\n\n${task}`;
@@ -621,6 +636,86 @@ function cmdStart(pos, flags) {
     lines.push(`Herdr window not reachable; the coordinator runs in hc. Show it with: herdr-app do terminal.keep --terminal ${address} --place tab`);
   }
   return lines.join("\n");
+}
+
+function endMember(m) { hc(["kill", m.address]); hc(["rm", m.address]); }
+
+function cmdStop(_pos, flags) {
+  const id = requireSwarm(flags);
+  const members = liveMembers(id);
+  for (const m of members.filter((x) => x.role !== "coordinator")) endMember(m);
+  for (const m of members.filter((x) => x.role === "coordinator")) endMember(m);
+  updateMeta(id, (m) => { m.status = "stopped"; m.finished = Date.now(); });
+  systemPost(id, `Swarm stopped by @${safeSelf(id, flags)}: ${members.length} member${members.length === 1 ? "" : "s"} ended.`);
+  return `${id} stopped (${members.length} members ended)`;
+}
+
+/** The caller's name for system notes; a non-member is "you". */
+function safeSelf(id, flags) {
+  try { return selfName(id, flags); } catch { return "you"; }
+}
+
+function cmdPause(_pos, flags) {
+  const id = requireSwarm(flags);
+  if (readMeta(id).status !== "live") throw new Usage(`swarm ${id} is ${readMeta(id).status}, not live`);
+  updateMeta(id, (m) => { m.status = "paused"; });
+  const working = liveMembers(id).filter((m) => m.role !== "coordinator" && m.status === "working");
+  for (const m of working) hc(["interrupt", m.address]);
+  systemPost(id, `Swarm paused by @${safeSelf(id, flags)}; posts are held until resume.${working.length ? ` Interrupted: ${working.map((m) => "@" + m.name).join(" ")}.` : ""}`);
+  return `${id} paused${working.length ? `; interrupted ${working.map((m) => "@" + m.name).join(" ")}` : ""}`;
+}
+
+function cmdResume(_pos, flags) {
+  const id = requireSwarm(flags);
+  if (readMeta(id).status !== "paused") throw new Usage(`swarm ${id} is not paused`);
+  updateMeta(id, (m) => { m.status = "live"; });
+  systemPost(id, `Swarm resumed by @${safeSelf(id, flags)}.`);
+  const out = cmdRedeliver([], { ...flags, swarm: id });
+  return `${id} resumed; ${out}`;
+}
+
+function cmdRestart(pos, flags) {
+  const id = requireSwarm(flags);
+  const name = pos[0];
+  if (!name) throw new Usage("usage: swarm restart <name>");
+  const meta = readMeta(id);
+  const rec = meta.members?.[name];
+  if (!rec) throw new Usage(`no record of @${name} in this swarm (started before restart existed?); use swarm add`);
+  const current = liveMembers(id).find((m) => m.name === name);
+  if (current) endMember(current);
+  const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${rec.role}`, `swarm.harness=${rec.harness}`, ...(rec.model ? [`swarm.model=${rec.model}`] : [])];
+  const task = `You are @${name} in swarm "${meta.title}" (${id}). You were restarted; your earlier work may be partly done, check before redoing it.\n\n## Your brief\n\n${rec.brief}`;
+  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role: rec.role, kind: rec.role === "coordinator" ? "coordinator" : "worker", harnessName: rec.harness, model: rec.model, args: rec.args, cwd: rec.cwd, task, labels });
+  updateMeta(id, (m) => { m.members[name] = { ...rec, address, started: Date.now(), restarts: (rec.restarts ?? 0) + 1 }; });
+  if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}\n`);
+  systemPost(id, `@${name} restarted by @${safeSelf(id, flags)} (${address}).`);
+  return `@${name} restarted as ${address}`;
+}
+
+function answerBlocked(pos, flags, verb) {
+  const id = requireSwarm(flags);
+  const name = pos[0];
+  if (!name) throw new Usage(`usage: swarm ${verb} <name>`);
+  const m = liveMembers(id).find((x) => x.name === name);
+  if (!m) throw new Usage(`no live member "${name}"`);
+  if (m.status !== "blocked") throw new Usage(`@${name} is ${m.status ?? "not reporting"}, not blocked: nothing to ${verb}`);
+  const h = loadHarnesses()[m.harness ?? "claude"] ?? {};
+  const keys = (verb === "approve" ? h.approveKeys : h.denyKeys) ?? (verb === "approve" ? ["enter"] : ["esc"]);
+  const r = hc(["keys", m.address, ...keys]);
+  if (!r.ok) throw new HcError(`hc keys failed: ${(r.err || r.out).trim()}`);
+  systemPost(id, `@${safeSelf(id, flags)} ${verb === "approve" ? "approved" : "denied"} @${name}${m.task ? `: ${m.task}` : ""}.`);
+  return `@${name}: pressed ${keys.join(" ")} (${verb})`;
+}
+const cmdApprove = (pos, flags) => answerBlocked(pos, flags, "approve");
+const cmdDeny = (pos, flags) => answerBlocked(pos, flags, "deny");
+
+const FINISHED = new Set(["done", "stopped", "failed"]);
+
+function cmdArchive(pos, flags) {
+  const ids = flags.finished ? listSwarms().filter((m) => FINISHED.has(m.status)).map((m) => m.id) : pos;
+  if (!ids.length) throw new Usage("usage: swarm archive <id>… | --finished");
+  for (const id of ids) { if (!fs.existsSync(metaPath(id))) throw new Usage(`no swarm ${id}`); updateMeta(id, (m) => { m.archived = true; }); }
+  return `archived ${ids.length}`;
 }
 
 function cmdConfig(pos, flags) {
@@ -765,10 +860,10 @@ function cmdDone(_pos, flags) {
 }
 
 function cmdLs(_pos, flags) {
-  const list = listSwarms();
-  if (flags.json) return JSON.stringify(list);
+  const list = listSwarms().filter((m) => flags.all || !m.archived);
+  if (flags.json) return JSON.stringify(list.map((m) => ({ id: m.id, title: m.title, objective: m.objective ?? m.title, status: m.status, created: m.created ?? null, finished: m.finished ?? null, cwd: m.cwd ?? null, template: m.template ?? null, members: Object.keys(m.members ?? {}).length, archived: Boolean(m.archived) })));
   if (!list.length) return "(no swarms)";
-  return list.map((m) => `${m.id}  ${m.status.padEnd(4)}  ${m.title}  (${readBoard(m.id).posts.length} posts)`).join("\n");
+  return list.map((m) => `${m.id}  ${m.status.padEnd(7)}  ${m.title}  (${readBoard(m.id).posts.length} posts)`).join("\n");
 }
 
 function herdrApp(args) {
@@ -836,7 +931,12 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
   swarm board [--since SEQ] [--last N] [--mentions NAME] [--json]
   swarm members [--json]
   swarm redeliver                                 retry posts that could not reach a member
-  swarm retire <name> [--reason TEXT]             end a member's terminal
+  swarm retire|remove <name> [--reason TEXT]      end a member's terminal
+  swarm restart <name>                            end it and start it again with the same brief
+  swarm approve|deny <name>                       answer a blocked member's prompt (keys per harness)
+  swarm pause | swarm resume                      hold posts (and interrupt working members) / deliver them
+  swarm stop                                      end every member and the coordinator
+  swarm archive <id>… | --finished                hide finished swarms from the panel (files stay)
   swarm done                                      mark the swarm finished
   swarm open [--tab]                              the panel beside this terminal, or the Swarm management tab
   swarm ls | swarm protocol worker|coordinator | swarm help
@@ -871,7 +971,7 @@ function parseArgv(argv) {
   return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
 }
 
-const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, harnesses: cmdHarnesses, post: cmdPost, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
+const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, harnesses: cmdHarnesses, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
 
 function main(argv = process.argv.slice(2)) {
   const [cmd, ...more] = argv;
