@@ -140,3 +140,24 @@ test("nextCurrent follows a new swarm only when the shown one just finished", as
   assert.equal(nextCurrent({ current: "gone", lastStatus: "live", pinned: null, swarms }), "n", "a vanished swarm: newest active");
   assert.equal(nextCurrent({ current: null, lastStatus: null, pinned: null, swarms: [{ id: "o", status: "stopped", created: 1 }] }), "o", "no active: the newest of all");
 });
+
+import { roleRows, harnessChips } from "../mods/swarm/logic.js";
+
+test("harnessChips: built-ins, then virtual ones, then the template default", () => {
+  const chips = harnessChips([
+    { name: "claude", installed: true, command: "claude" }, { name: "codex", installed: false, command: "codex" },
+    { name: "claude-qwen", installed: true, virtual: true, base: "claude", host: "localhost:4000", main_model: "qwen3-coder-480b" },
+  ]);
+  assert.deepEqual(chips.map((c) => [c.name, c.label, c.virtual]), [
+    ["claude", "claude", false], ["codex", "codex (not installed)", false],
+    ["claude-qwen", "claude-qwen", true],
+    ["default", "template default", false],
+  ]);
+  assert.match(chips[2].tooltip, /claude → localhost:4000 · qwen3-coder-480b/);
+  assert.match(chips[3].tooltip, /default_harness/);
+});
+
+test("roleRows: a role on the template default is known; a role on a missing virtual harness is not", () => {
+  const rows = roleRows([{ name: "worker", harness: "default" }, { name: "verifier", harness: "claude-kimi" }, { name: "monitor", harness: "claude-qwen" }], [{ name: "claude", installed: true }, { name: "claude-qwen", installed: true, virtual: true }]);
+  assert.deepEqual(rows.map((r) => [r.name, r.known, r.installed]), [["worker", true, true], ["verifier", false, false], ["monitor", true, true]]);
+});

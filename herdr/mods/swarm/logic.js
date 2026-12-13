@@ -102,9 +102,18 @@ export function firstNew(posts, seenSeq) {
 export function roleRows(roles, harnesses) {
   const byName = new Map((harnesses ?? []).map((h) => [h.name, h]));
   return (roles ?? []).map((r) => {
+    if (r.harness === "default") return { ...r, known: true, installed: true };
     const h = byName.get(r.harness);
     return { ...r, known: Boolean(h), installed: Boolean(h?.installed) };
   });
+}
+
+/** The Harness chips of the role editor: built-ins, virtual harnesses, then "template default". */
+export function harnessChips(harnesses) {
+  const list = harnesses ?? [];
+  const builtin = list.filter((h) => !h.virtual).map((h) => ({ name: h.name, label: h.installed ? h.name : `${h.name} (not installed)`, virtual: false, tooltip: h.command ?? "" }));
+  const virtual = list.filter((h) => h.virtual).map((h) => ({ name: h.name, label: h.name, virtual: true, tooltip: `virtual: ${h.base} → ${h.host ?? "?"} · ${h.main_model ?? ""}` }));
+  return [...builtin, ...virtual, { name: "default", label: "template default", virtual: false, tooltip: "the template's default_harness, else claude" }];
 }
 
 const STATUS_WORD = { live: "running", paused: "paused", stopped: "stopped", done: "done", failed: "failed" };

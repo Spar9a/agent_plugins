@@ -8,7 +8,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { terminals, panes, focused, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
-import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent } from "./logic.js";
+import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent, harnessChips } from "./logic.js";
 
 const WIDE = 800; // px: a tab's width, where the board and the members column sit side by side
 const SIDE = 380; // px: the members column
@@ -69,6 +69,7 @@ export default class Swarm extends View {
       folder: InputState.new({ placeholder: "folder the swarm works in" }),
       template: "feature-team",
       roster: null,
+      harnessAll: null,
       ownTab: true,
       starting: false,
     };
@@ -211,7 +212,7 @@ export default class Swarm extends View {
     const roster = rows ? rosterArg(rows) : "";
     // An emptied roster means "coordinator alone": the solo template says so without a roster flag.
     const shape = rows && !roster ? ["--template", "solo"] : [...(this.form.template ? ["--template", this.form.template] : []), ...(roster ? ["--roster", roster] : [])];
-    const args = ["start", task, "--cwd", folder, ...shape, ...(this.form.ownTab ? [] : ["--no-tab"])];
+    const args = ["start", task, "--cwd", folder, ...shape, ...(this.form.harnessAll ? ["--harness-all", this.form.harnessAll] : []), ...(this.form.ownTab ? [] : ["--no-tab"])];
     this.form.starting = true;
     cx.spawn(async (cx) => {
       try {
@@ -280,6 +281,11 @@ export default class Swarm extends View {
 
   field(t, label, el, right = null) {
     return v_flex().gap(4).child(h_flex().items_center().child(div().text_size(11).text_color(t.dim).child(label)).child(div().flex_1()).when(Boolean(right), (e) => e.child(right))).child(el);
+  }
+
+  /** Opens the Harnesses tab (its own mod). */
+  manageLink(t, id) {
+    return div().id(id).text_size(10.5).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click(() => run("tab.new", { name: "Harnesses", mod: "harnesses" })).child("Manage harnesses ↗");
   }
 
   check(t, id, on, label, onClick) {
@@ -534,6 +540,10 @@ export default class Swarm extends View {
         .children(rows.map(rosterRow))
         .when(rows.length === 0, (el) => el.child(div().px(10).py(8).text_size(11.5).text_color(t.dim).child("No members in this roster: the coordinator works alone and may add members itself."))),
         div().id("roles-link").text_size(10.5).text_color(t.accent).cursor_pointer().on_click((_e, cx) => { this.side = "config"; this.tab = "config"; cx.notify(); }).child("Edit roles in Config")))
+      .child(this.field(t, "Harness for this swarm", h_flex().flex_wrap().gap(6)
+        .child(this.chip(t, "ha-role", "per role", this.form.harnessAll === null, (_e, cx) => { this.form.harnessAll = null; cx.notify(); }, "each role's own harness, or the template default"))
+        .children(this.config.harnesses.filter((h) => h.virtual).map((h) => this.chip(t, `ha-${h.name}`, `all on ${h.name}`, this.form.harnessAll === h.name, (_e, cx) => { this.form.harnessAll = h.name; cx.notify(); }, `${h.base} → ${h.host} · this run only; roles and templates stay as they are`)))
+        .when(!this.config.harnesses.some((h) => h.virtual), (el) => el.child(div().text_size(11).text_color(t.dim).child("no virtual harnesses yet"))), this.manageLink(t, "manage-new")))
       .child(h_flex().gap(16).items_center()
         .child(this.check(t, "own-tab", this.form.ownTab, "open in its own tab", (_e, cx) => { this.form.ownTab = !this.form.ownTab; cx.notify(); }))
         .child(div().flex_1())
@@ -591,7 +601,8 @@ export default class Swarm extends View {
         .child(div().w(70).child(this.field(t, "Members", this.textInput(t, e.count))))
         .when(name !== "coordinator", (el) => el.child(div().flex_1().child(this.field(t, "Reports to", h_flex().flex_wrap().gap(4).pt(5)
           .children(["coordinator", ...others].map((n) => this.chip(t, `rep-${n}`, n, e.reportsTo === n, (_e, cx) => { e.reportsTo = n; cx.notify(); }))))))))
-      .child(this.field(t, "Harness", h_flex().flex_wrap().gap(6).children(this.config.harnesses.map((h) => this.chip(t, `h-${h.name}`, h.installed ? h.name : `${h.name} (not installed)`, e.harness === h.name, (_e, cx) => { e.harness = h.name; cx.notify(); }, h.command)))))
+      .child(this.field(t, "Harness", h_flex().flex_wrap().gap(6).children(harnessChips(this.config.harnesses).map((h) => this.chip(t, `h-${h.name}`, h.label, e.harness === h.name, (_e, cx) => { e.harness = h.name; cx.notify(); }, h.tooltip)))
+        .when(!harnessChips(this.config.harnesses).some((h) => h.name === e.harness), (el) => el.child(this.pill(t, `${e.harness}: missing`, t.blocked))), this.manageLink(t, "manage-editor")))
       .child(h_flex().gap(10).child(div().flex_1().child(this.field(t, "Model", this.textInput(t, e.model)))).child(div().flex_1().child(this.field(t, "Args", this.textInput(t, e.args)))))
       .child(this.field(t, "Description", this.textInput(t, e.desc)))
       .child(this.field(t, "Role prompt", Textarea.new(e.prompt).w_full().min_h(110).p(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground), div().text_size(10.5).text_color(t.dim).child(FIELD_VARS)))
@@ -620,7 +631,7 @@ export default class Swarm extends View {
         .on_click((_e, cx) => { this.expandedTemplate = on ? null : tp.name; cx.notify(); })
         .child(h_flex().gap(6).items_center()
           .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(tp.name))
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tp.roster.map((r) => `${r.role} ×${r.count}`).join(" · ") || "coordinator only"))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child((tp.roster.map((r) => `${r.role} ×${r.count}`).join(" · ") || "coordinator only") + (tp.default_harness ? ` · ${tp.default_harness}` : "")))
           .child(div().text_size(10.5).text_color(t.dim).child(tp.source)))
         .when(on, (el) => el.child(v_flex().pt(4).gap(4)
           .children(tp.roster.map((r) => h_flex().gap(6).items_center()
@@ -630,6 +641,10 @@ export default class Swarm extends View {
             .child(this.button(t, `tp-plus-${tp.name}-${r.role}`, "+", "plain", setCount(r.role, 1), true))))
           .when(missing.length > 0, (el) => el.child(h_flex().flex_wrap().gap(4).items_center().child(div().text_size(11).text_color(t.dim).child("add role:"))
             .children(missing.map((role) => this.chip(t, `tp-add-${tp.name}-${role}`, `+ ${role}`, false, addRole(role))))))
+          .child(h_flex().flex_wrap().gap(4).items_center().child(div().text_size(11).text_color(t.dim).child("default harness:").tooltip("roles set to \"template default\" use it"))
+            .child(this.chip(t, `tp-dh-${tp.name}-none`, "none (claude)", !tp.default_harness, (_e, cx) => this.act(cx, ["templates", "set", tp.name, "--json", JSON.stringify({ default_harness: "" })], { title: `Template ${tp.name}` })))
+            .children(this.config.harnesses.filter((h) => h.virtual).map((h) => this.chip(t, `tp-dh-${tp.name}-${h.name}`, h.name, tp.default_harness === h.name, (_e, cx) => this.act(cx, ["templates", "set", tp.name, "--json", JSON.stringify({ default_harness: h.name })], { title: `Template ${tp.name}` }), `${h.base} → ${h.host}`)))
+            .when(Boolean(tp.default_harness) && !this.config.harnesses.some((h) => h.name === tp.default_harness), (el) => el.child(this.pill(t, `${tp.default_harness}: missing`, t.blocked))))
           .when(tp.source === "custom", (el) => el.child(h_flex().child(this.button(t, `tp-rm-${tp.name}`, ["feature-team", "pair", "solo"].includes(tp.name) ? "Reset to default" : this.confirm === `tp-rm-${tp.name}` ? "Confirm delete" : "Delete template", "danger", (_e, cx) => { const builtin = ["feature-team", "pair", "solo"].includes(tp.name); if (!builtin && this.confirm !== `tp-rm-${tp.name}`) { this.confirm = `tp-rm-${tp.name}`; cx.notify(); return; } this.confirm = null; this.act(cx, ["templates", "rm", tp.name], { title: builtin ? `Template ${tp.name} reset` : `Template ${tp.name} removed` }); }, true))))));
     });
     const newRow = this.newTemplate
@@ -665,7 +680,7 @@ export default class Swarm extends View {
       .when(this.expanded === "__new__" && Boolean(this.editor), (el) => el.child(this.roleEditor(t)))
       .children(rows.map(roleRow))
       .when(this.config.loaded, (el) => el.child(this.templatesSection(t)))
-      .child(div().px(12).pt(10).text_size(10.5).text_color(t.dim).child("Files: ~/.herdr/swarm/roles/<role>.md · templates/<name>.json · swarm harnesses"));
+      .child(h_flex().px(12).pt(10).gap(8).items_center().child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child("Files: ~/.herdr/swarm/roles/<role>.md · templates/<name>.json · ~/.herdr/harnesses/<name>.toml")).child(this.manageLink(t, "manage-config")));
   }
 
   // ---------------------------------------------------------------- right column / side tabs
@@ -792,6 +807,8 @@ export default class Swarm extends View {
     // Other copies (popup, sidebar) read the swarm list this copy keeps.
     const published = shared("swarm.list");
     if (!published || published.length !== this.swarms.length || published.some((m, i) => m.id !== this.swarms[i]?.id || m.status !== this.swarms[i]?.status)) setShared("swarm.list", this.swarms.map((m) => ({ id: m.id, title: m.title, status: m.status, created: m.created, finished: m.finished, retired: m.retired ?? [] })));
+    const rev = shared("harnesses.rev");
+    if (rev && rev !== this.harnessRev) { this.harnessRev = rev; cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); }); }
     const picked = shared("swarm.pick");
     if (picked && picked !== this.current && this.swarms.some((m) => m.id === picked)) { setShared("swarm.pick", null); this.pick(picked); cx.spawn(async (cx) => { await this.reload(); cx.notify(); }); }
     const root = v_flex().id("root").size_full().min_h(0).bg(t.surface).text_color(t.foreground)
