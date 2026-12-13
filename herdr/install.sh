@@ -33,7 +33,9 @@ cp "$root/skills/swarm/SKILL.md" "$claude_home/skills/swarm/"
 
 if command -v herdr-app >/dev/null 2>&1; then
   for mod in swarm usage; do
-    if ! herdr-app check "$herdr_home/mods/$mod" 2>&1 | grep -v "^WARN"; then echo "install.sh: herdr-app check failed for $mod" >&2; exit 1; fi
+    out="$(herdr-app check "$herdr_home/mods/$mod" 2>&1)"; rc=$?
+    printf '%s\n' "$out" | grep -v "^WARN" || true
+    [ "$rc" -eq 0 ] || { echo "install.sh: herdr-app check failed for $mod" >&2; exit 1; }
   done
   if [ "$with_layout" -eq 1 ]; then
     # The Swarm sidebar row goes into the layout the window shows, if it is a personal (cloned) one.

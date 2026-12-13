@@ -183,8 +183,11 @@ the TUI pages were left out. Where the mockup shows dollars, the panel shows "â€
 - `this.input` (the compose state) shadowed a helper named `input`; helpers are `textInput`.
 - The coordinator's tab opens in the space the window shows, whatever `--cwd` says
   (`terminal.keep` has no space argument).
-- The sidebar row reads the swarm list from shared state `swarm.list`, published by a pane or tab
-  copy; before one has run it says "no swarm".
+- The sidebar row keeps its own swarm list (it reads and watches `~/.herdr/swarms` itself); the
+  switcher popup reads the shared `swarm.list` the pane publishes, since it is always opened from one.
+- `swarm stop` ends a coordinator only when `swarm start` launched it (`coordinator_launched`); a
+  coordinator that is the person's own session (`swarm new`) just loses its swarm labels.
+- `swarm pause` records whom it interrupted; `swarm resume` tells them to continue.
 - hc's template `command` parser strips double quotes: a TOML array for Codex must sit inside
   single quotes (`-c 'sandbox_workspace_write.writable_roots=["â€¦"]'`).
 - `terminal.keep` answers `{pending: true}` before the tab exists; `swarm start` polls `herdr-app

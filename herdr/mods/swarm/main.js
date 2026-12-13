@@ -8,7 +8,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { terminals, panes, focused, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
-import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg } from "./logic.js";
+import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent } from "./logic.js";
 
 const WIDE = 800; // px: a tab's width, where the board and the members column sit side by side
 const SIDE = 380; // px: the members column
@@ -45,7 +45,20 @@ export default class Swarm extends View {
     this.config = { roles: [], harnesses: [], templates: [], loaded: false, error: null };
     this.handle = cx.focus_handle();
     const view = props()?.view;
-    if (view === "sidebar" || view === "switch") return;
+    if (view === "switch") return;
+    if (view === "sidebar") {
+      // The sidebar row keeps its own list: no pane or tab needs to be open for it to count.
+      if (checking()) return;
+      cx.spawn(async (cx) => { await this.loadSwarms(); cx.notify(); });
+      cx.spawn(async (cx) => {
+        for (;;) {
+          try { await watchFolder(this.root); } catch { await new Promise((r) => cx.timer.after(5000, r)); }
+          await this.loadSwarms();
+          cx.notify();
+        }
+      });
+      return;
+    }
     if (view === "add") { this.initAdd(cx); return; }
     this.scroll = ScrollHandle.new();
     this.input = InputState.new({ placeholder: "Message the swarm… (@name to address, @all for everyone)" });
@@ -83,7 +96,7 @@ export default class Swarm extends View {
 
   // ---------------------------------------------------------------- data
 
-  async reload() {
+  async loadSwarms() {
     let dirs = [];
     try { dirs = await fs.readdir(this.root); } catch { dirs = []; }
     const metas = [];
@@ -94,13 +107,13 @@ export default class Swarm extends View {
     }
     metas.sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
     this.swarms = metas.filter((m) => !m.archived);
-    let want = this.current ?? props()?.swarm ?? null;
-    const cur = this.swarms.find((m) => m.id === want);
-    const newestActive = this.swarms.find((m) => ACTIVE.has(m.status));
-    // A pinned copy (props.swarm) stays put; a management copy follows a new swarm once the shown one is over.
-    if (!props()?.swarm && newestActive && (!cur || !ACTIVE.has(cur.status)) && newestActive.id !== want) { want = newestActive.id; this.filter = null; this.selected = null; this.seenAtOpen = this.seen(); }
-    if (!want) want = newestActive?.id ?? this.swarms[0]?.id ?? null;
-    this.current = this.swarms.some((m) => m.id === want) ? want : this.swarms[0]?.id ?? null;
+  }
+
+  async reload() {
+    await this.loadSwarms();
+    const next = nextCurrent({ current: this.current, lastStatus: this.lastStatus ?? null, pinned: props()?.swarm ?? null, swarms: this.swarms });
+    if (next !== this.current) { this.current = next; this.filter = null; this.selected = null; this.seenAtOpen = this.seen(); }
+    this.lastStatus = this.meta()?.status ?? null;
     const before = this.board.posts.length;
     const txt = this.current ? await readTextFile(`${this.root}/${this.current}/board.jsonl`) : null;
     this.board = parseBoard(txt ?? "");
@@ -153,6 +166,7 @@ export default class Swarm extends View {
 
   pick(id) {
     this.current = id;
+    this.lastStatus = this.swarms.find((m) => m.id === id)?.status ?? null;
     this.filter = null;
     this.selected = null;
     this.confirm = null;
@@ -309,7 +323,7 @@ export default class Swarm extends View {
         .child(div().flex_1())
         .when(this.swarms.length > 1, (el) => el.child(h_flex().gap(2).items_center().child(arrow("prev", "‹", -1)).child(div().text_size(10.5).text_color(t.dim).child(`${idx + 1}/${this.swarms.length}`)).child(arrow("next", "›", 1))))
         .when(active, (el) => el.child(this.button(t, "pause", meta.status === "paused" ? "Resume" : "Pause", "plain", (_e, cx) => this.act(cx, [meta.status === "paused" ? "resume" : "pause", "--swarm", meta.id], { title: meta.status === "paused" ? "Swarm resumed" : "Swarm paused" }), true)))
-        .when(active, (el) => el.child(this.button(t, "stop", this.confirm === "stop" ? "Confirm stop" : "Stop swarm", "danger", (_e, cx) => {
+        .when(active, (el) => el.child(this.button(t, "stop", this.confirm === "stop" ? (meta.coordinator_launched ? "Confirm: end all members" : "Confirm: end members, keep your session") : "Stop swarm", "danger", (_e, cx) => {
           if (this.confirm !== "stop") { this.confirm = "stop"; cx.notify(); return; }
           this.confirm = null;
           this.act(cx, ["stop", "--swarm", meta.id], { title: "Swarm stopped" });
@@ -400,8 +414,8 @@ export default class Swarm extends View {
     const actions = h_flex().pt(6).gap(6).flex_wrap()
       .child(this.button(t, `open-${m.name}`, "Open pane", "plain", (_e, cx) => { this.open(m); cx.notify(); }, true))
       .child(this.button(t, `msg-${m.name}`, "Message", "plain", (_e, cx) => { this.input.set_value(`@${m.name} `); this.mainView = "board"; this.tab = "board"; cx.timer.after(50, () => this.input.focus()); cx.notify(); }, true))
-      .when(active && m.role !== "coordinator", (el) => el.child(this.button(t, `restart-${m.name}`, "Restart", "plain", (_e, cx) => this.act(cx, ["restart", "--swarm", meta.id, m.name], { title: `@${m.name}` }), true)))
-      .when(active && m.role !== "coordinator", (el) => el.child(this.button(t, `rm-${m.name}`, this.confirm === `rm-${m.name}` ? "Confirm remove" : "Remove", "danger", (_e, cx) => {
+      .when(active && m.live && m.role !== "coordinator", (el) => el.child(this.button(t, `restart-${m.name}`, "Restart", "plain", (_e, cx) => this.act(cx, ["restart", "--swarm", meta.id, m.name], { title: `@${m.name}` }), true)))
+      .when(active && m.live && m.role !== "coordinator", (el) => el.child(this.button(t, `rm-${m.name}`, this.confirm === `rm-${m.name}` ? "Confirm remove" : "Remove", "danger", (_e, cx) => {
         if (this.confirm !== `rm-${m.name}`) { this.confirm = `rm-${m.name}`; cx.notify(); return; }
         this.confirm = null;
         this.act(cx, ["remove", "--swarm", meta.id, m.name, "--reason", "removed from the Swarm panel"], { title: `@${m.name} removed` });
@@ -616,7 +630,7 @@ export default class Swarm extends View {
             .child(this.button(t, `tp-plus-${tp.name}-${r.role}`, "+", "plain", setCount(r.role, 1), true))))
           .when(missing.length > 0, (el) => el.child(h_flex().flex_wrap().gap(4).items_center().child(div().text_size(11).text_color(t.dim).child("add role:"))
             .children(missing.map((role) => this.chip(t, `tp-add-${tp.name}-${role}`, `+ ${role}`, false, addRole(role))))))
-          .when(tp.source === "custom", (el) => el.child(h_flex().child(this.button(t, `tp-rm-${tp.name}`, this.confirm === `tp-rm-${tp.name}` ? "Confirm delete" : "Delete template", "danger", (_e, cx) => { if (this.confirm !== `tp-rm-${tp.name}`) { this.confirm = `tp-rm-${tp.name}`; cx.notify(); return; } this.confirm = null; this.act(cx, ["templates", "rm", tp.name], { title: `Template ${tp.name} removed` }); }, true))))));
+          .when(tp.source === "custom", (el) => el.child(h_flex().child(this.button(t, `tp-rm-${tp.name}`, ["feature-team", "pair", "solo"].includes(tp.name) ? "Reset to default" : this.confirm === `tp-rm-${tp.name}` ? "Confirm delete" : "Delete template", "danger", (_e, cx) => { const builtin = ["feature-team", "pair", "solo"].includes(tp.name); if (!builtin && this.confirm !== `tp-rm-${tp.name}`) { this.confirm = `tp-rm-${tp.name}`; cx.notify(); return; } this.confirm = null; this.act(cx, ["templates", "rm", tp.name], { title: builtin ? `Template ${tp.name} reset` : `Template ${tp.name} removed` }); }, true))))));
     });
     const newRow = this.newTemplate
       ? h_flex().mx(6).my(2).px(10).h(34).gap(6).items_center()
@@ -746,7 +760,7 @@ export default class Swarm extends View {
 
   sidebarView(t) {
     const all = terminals();
-    const list = (shared("swarm.list") ?? []).filter((m) => ACTIVE.has(m.status));
+    const list = this.swarms.filter((m) => ACTIVE.has(m.status));
     let active = 0; let blocked = 0;
     for (const m of list) { const g = groupMembers(all, m.retired ?? [], m.id); active += g.active.length; blocked += g.needs_you.length; }
     return h_flex().id("swarm-side").size_full().px(10).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))

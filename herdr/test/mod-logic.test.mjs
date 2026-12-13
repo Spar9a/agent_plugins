@@ -116,3 +116,27 @@ test("roster helpers", async () => {
   assert.equal(rosterArg(rows), "worker=2,verifier=1");
   assert.equal(rosterArg([{ role: "worker", count: 0 }]), "");
 });
+
+test("groupMembers reads the member's current task from the report or status message", async () => {
+  const { groupMembers } = await import("../mods/swarm/logic.js");
+  const ts = [
+    { address: "t2", labels: { swarm: "s", "swarm.name": "a", "swarm.role": "worker" }, status: "blocked", report: { msg: "Wants to run make migrate" } },
+    { address: "t3", labels: { swarm: "s", "swarm.name": "b", "swarm.role": "worker" }, status: { state: "working", msg: "writing README" } },
+    { address: "t4", labels: { swarm: "s", "swarm.name": "c", "swarm.role": "worker" }, status: "idle" },
+  ];
+  const g = groupMembers(ts, [], "s");
+  assert.equal(g.needs_you[0].task, "Wants to run make migrate");
+  assert.equal(g.active[0].task, "writing README");
+  assert.equal(g.standing_by[0].task, null);
+});
+
+test("nextCurrent follows a new swarm only when the shown one just finished", async () => {
+  const { nextCurrent } = await import("../mods/swarm/logic.js");
+  const swarms = [{ id: "n", status: "live", created: 3 }, { id: "f", status: "done", created: 2 }, { id: "o", status: "stopped", created: 1 }];
+  assert.equal(nextCurrent({ current: "f", lastStatus: "live", pinned: null, swarms }), "n", "shown swarm went live→done: follow the newest active");
+  assert.equal(nextCurrent({ current: "f", lastStatus: "done", pinned: null, swarms }), "f", "the person picked a finished swarm: stay");
+  assert.equal(nextCurrent({ current: "f", lastStatus: "live", pinned: "f", swarms }), "f", "a pinned copy never moves");
+  assert.equal(nextCurrent({ current: null, lastStatus: null, pinned: null, swarms }), "n", "nothing shown: newest active");
+  assert.equal(nextCurrent({ current: "gone", lastStatus: "live", pinned: null, swarms }), "n", "a vanished swarm: newest active");
+  assert.equal(nextCurrent({ current: null, lastStatus: null, pinned: null, swarms: [{ id: "o", status: "stopped", created: 1 }] }), "o", "no active: the newest of all");
+});

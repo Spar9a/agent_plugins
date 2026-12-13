@@ -44,7 +44,9 @@ export function groupMembers(terminals, retired, id) {
     const l = t.labels ?? {};
     if (l.swarm !== id || !l["swarm.name"]) continue;
     const status = statusWord(t);
-    const m = { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, harness: l["swarm.harness"] ?? null, address: t.address, status, since: t.status_ms ?? null, live: true };
+    // The agent's own status line: Herdr hands it to mods as `report`, hc as `status.msg`.
+    const task = t.report?.msg ?? (typeof t.status === "object" ? t.status?.msg : null) ?? null;
+    const m = { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, harness: l["swarm.harness"] ?? null, address: t.address, status, task, since: t.status_ms ?? null, live: true };
     groups[memberState(status, true)].push(m);
   }
   const liveNames = new Set([...groups.active, ...groups.needs_you, ...groups.standing_by].map((m) => m.name));
@@ -139,4 +141,19 @@ export function rosterFromTemplate(template, roles) {
 /** `worker=2,verifier=1` for `swarm start --roster`; roles with zero members drop out. */
 export function rosterArg(rows) {
   return (rows ?? []).filter((r) => r.count > 0).map((r) => `${r.role}=${r.count}`).join(",");
+}
+
+const ACTIVE_STATUS = new Set(["live", "paused"]);
+
+/** Which swarm a console shows next. A pinned copy never moves; a management copy follows the
+ *  newest active swarm when nothing is shown, when the shown one vanished, or when the shown one
+ *  just went from active to finished (lastStatus is what it was at the previous reload). */
+export function nextCurrent({ current, lastStatus, pinned, swarms }) {
+  const list = swarms ?? [];
+  const newestActive = list.find((m) => ACTIVE_STATUS.has(m.status)) ?? null;
+  if (pinned) return list.some((m) => m.id === pinned) ? pinned : current;
+  const cur = list.find((m) => m.id === current) ?? null;
+  if (!cur) return newestActive?.id ?? list[0]?.id ?? null;
+  if (ACTIVE_STATUS.has(lastStatus) && !ACTIVE_STATUS.has(cur.status) && newestActive && newestActive.id !== cur.id) return newestActive.id;
+  return cur.id;
 }

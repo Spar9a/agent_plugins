@@ -470,12 +470,12 @@ test("members --json carries the current task", () => {
   assert.equal(ms.find((m) => m.name === "parser").task, "Wants to run make migrate");
 });
 
-test("stop ends members then the coordinator and marks the swarm stopped", () => {
+test("stop ends the members, marks the swarm stopped, and spares the person's own coordinator terminal", () => {
   const id = newSwarm();
   setState({ terminals: live(id) });
   const r = swarm(["stop"]);
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(acts(["kill"]), [["kill", "t2"], ["kill", "t3"], ["kill", "t1"]]);
+  assert.deepEqual(acts(["kill"]), [["kill", "t2"], ["kill", "t3"]]);
   assert.equal(readJson(id).status, "stopped");
   assert.ok(readJson(id).finished > 0);
   assert.equal(posts(id).at(-1).kind, "system");
@@ -614,4 +614,47 @@ test("start --roster overrides and validates", () => {
   const solo = swarm(["start", "Alone", "--cwd", tmp, "--template", "solo"], { HC_TERMINAL_ID: "" });
   assert.equal(solo.status, 0, solo.stderr);
   assert.ok(!JSON.parse(fs.readFileSync(state, "utf8")).lastRun.template.task.includes("## Roster"));
+});
+
+test("stop keeps a coordinator that was the person's own session; kills one swarm started", () => {
+  const id = newSwarm();
+  setState({ terminals: live(id) });
+  const r = swarm(["stop"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(acts(["kill"]), [["kill", "t2"], ["kill", "t3"]], "the person's own terminal is not killed");
+  assert.ok(hcLog().some((a) => a[0] === "label" && a[1] === "t1" && a.includes("swarm=") && a.includes("swarm.name=") && a.includes("swarm.role=")), "its swarm labels are removed instead");
+  fs.writeFileSync(log, "");
+  const s = swarm(["start", "Own coordinator", "--cwd", tmp], { HC_TERMINAL_ID: "" });
+  assert.equal(s.status, 0, s.stderr);
+  const sid = swarmDirs().find((d) => d !== id);
+  assert.equal(readJson(sid).coordinator_launched, true);
+  setState({ terminals: [{ address: "t11", labels: { swarm: sid, "swarm.name": "coordinator", "swarm.role": "coordinator" }, state: "live", status: { state: "idle" } }] });
+  swarm(["stop", "--swarm", sid], { HC_TERMINAL_ID: "" });
+  assert.ok(acts(["kill"]).some((a) => a[1] === "t11"), "a launched coordinator is ended");
+});
+
+test("resume tells interrupted members to continue", () => {
+  const id = newSwarm();
+  setState({ terminals: live(id) });
+  swarm(["pause"]);
+  assert.deepEqual(readJson(id).interrupted, ["docs"]);
+  fs.writeFileSync(log, "");
+  setState({ terminals: live(id).map((t) => (t.address === "t3" ? { ...t, status: { state: "idle" } } : t)) });
+  const r = swarm(["resume"]);
+  assert.equal(r.status, 0, r.stderr);
+  const sends = hcLog().filter((a) => a[0] === "send");
+  assert.ok(sends.some((a) => a[1] === "t3" && /resumed.*continue/i.test(a[2])), JSON.stringify(sends));
+  assert.deepEqual(readJson(id).interrupted, []);
+});
+
+test("templates rm on a built-in with an override resets it", () => {
+  swarm(["templates", "set", "pair", "--json", JSON.stringify({ roster: [{ role: "worker", count: 3 }] })]);
+  assert.equal(JSON.parse(swarm(["templates", "--json"]).stdout).find((t) => t.name === "pair").source, "custom");
+  const r = swarm(["templates", "rm", "pair"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /default/);
+  const t = JSON.parse(swarm(["templates", "--json"]).stdout).find((t) => t.name === "pair");
+  assert.equal(t.source, "default");
+  assert.deepEqual(t.roster, [{ role: "worker", count: 1 }, { role: "verifier", count: 1 }]);
+  assert.equal(swarm(["templates", "rm", "pair"]).status, 2, "nothing to reset twice");
 });

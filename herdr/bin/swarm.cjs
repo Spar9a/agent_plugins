@@ -653,7 +653,7 @@ function cmdStart(pos, flags) {
   const roster = checkRoster(flags.roster ? parseRosterArg(flags.roster) : templateName ? templates[templateName].roster : [], roles);
   const meta = createSwarm(title, cwd, null);
   const id = meta.id;
-  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; });
+  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.coordinator_launched = true; });
   systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
   const names = rosterNames(roster);
@@ -713,12 +713,20 @@ function endMember(m) { hc(["kill", m.address]); hc(["rm", m.address]); }
 
 function cmdStop(_pos, flags) {
   const id = requireSwarm(flags);
+  const meta = readMeta(id);
   const members = liveMembers(id);
-  for (const m of members.filter((x) => x.role !== "coordinator")) endMember(m);
-  for (const m of members.filter((x) => x.role === "coordinator")) endMember(m);
+  const workers = members.filter((x) => x.role !== "coordinator");
+  for (const m of workers) endMember(m);
+  // A coordinator that swarm launched is ended; one that is the person's own session (swarm new) only loses its labels.
+  let kept = null;
+  for (const m of members.filter((x) => x.role === "coordinator")) {
+    if (meta.coordinator_launched) endMember(m);
+    else { hc(["label", m.address, "swarm=", "swarm.name=", "swarm.role=", "swarm.harness=", "swarm.model="]); kept = m.address; }
+  }
   updateMeta(id, (m) => { m.status = "stopped"; m.finished = Date.now(); });
-  systemPost(id, `Swarm stopped by @${safeSelf(id, flags)}: ${members.length} member${members.length === 1 ? "" : "s"} ended.`);
-  return `${id} stopped (${members.length} members ended)`;
+  const ended = workers.length + (meta.coordinator_launched ? members.length - workers.length : 0);
+  systemPost(id, `Swarm stopped by @${safeSelf(id, flags)}: ${ended} member${ended === 1 ? "" : "s"} ended${kept ? `; the coordinator's own terminal (${kept}) keeps running` : ""}.`);
+  return `${id} stopped (${ended} members ended${kept ? `; ${kept} kept, labels removed` : ""})`;
 }
 
 /** The caller's name for system notes; a non-member is "you". */
@@ -729,8 +737,8 @@ function safeSelf(id, flags) {
 function cmdPause(_pos, flags) {
   const id = requireSwarm(flags);
   if (readMeta(id).status !== "live") throw new Usage(`swarm ${id} is ${readMeta(id).status}, not live`);
-  updateMeta(id, (m) => { m.status = "paused"; });
   const working = liveMembers(id).filter((m) => m.role !== "coordinator" && m.status === "working");
+  updateMeta(id, (m) => { m.status = "paused"; m.interrupted = working.map((w) => w.name); });
   for (const m of working) hc(["interrupt", m.address]);
   systemPost(id, `Swarm paused by @${safeSelf(id, flags)}; posts are held until resume.${working.length ? ` Interrupted: ${working.map((m) => "@" + m.name).join(" ")}.` : ""}`);
   return `${id} paused${working.length ? `; interrupted ${working.map((m) => "@" + m.name).join(" ")}` : ""}`;
@@ -739,10 +747,21 @@ function cmdPause(_pos, flags) {
 function cmdResume(_pos, flags) {
   const id = requireSwarm(flags);
   if (readMeta(id).status !== "paused") throw new Usage(`swarm ${id} is not paused`);
+  const interrupted = readMeta(id).interrupted ?? [];
   updateMeta(id, (m) => { m.status = "live"; });
-  systemPost(id, `Swarm resumed by @${safeSelf(id, flags)}.`);
+  const who = safeSelf(id, flags);
+  systemPost(id, `Swarm resumed by @${who}.`);
   const out = cmdRedeliver([], { ...flags, swarm: id });
-  return `${id} resumed; ${out}`;
+  // Members whose turn pause cut short are told to pick their work back up.
+  const members = liveMembers(id);
+  const told = [];
+  for (const name of interrupted) {
+    const m = members.find((x) => x.name === name);
+    if (!m || m.status === "blocked" || m.status === "error") continue;
+    if (hc(["send", m.address, `@${name}: the swarm was paused and is now resumed by @${who}. Continue where you were interrupted; check the board with swarm board --mentions ${name} first.`]).ok) told.push(name);
+  }
+  updateMeta(id, (m) => { m.interrupted = interrupted.filter((n) => !told.includes(n)); });
+  return `${id} resumed; ${out}${told.length ? `; told ${told.map((n) => "@" + n).join(" ")} to continue` : ""}`;
 }
 
 function cmdRestart(pos, flags) {
@@ -858,8 +877,12 @@ function cmdTemplates(pos, flags) {
     return `${name}: ${roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}`;
   }
   if (sub === "rm") {
-    if (BUILTIN_TEMPLATES[name]) throw new Usage(`"${name}" is built in and cannot be removed`);
     const f = path.join(d, `${name}.json`);
+    if (BUILTIN_TEMPLATES[name]) {
+      if (!fs.existsSync(f)) throw new Usage(`"${name}" is built in and already at its default`);
+      fs.unlinkSync(f);
+      return `${name}: back to the built-in default`;
+    }
     if (!fs.existsSync(f)) throw new Usage(`no custom template "${name}"`);
     fs.unlinkSync(f);
     return `${name}: removed`;
