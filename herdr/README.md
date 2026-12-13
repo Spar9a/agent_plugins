@@ -187,7 +187,7 @@ Codex's, whose Codex parser is a reduced version of t3code's.
 
 ## Virtual harnesses
 
-A virtual harness is a saved launch profile: Claude Code (or Codex) run against another endpoint with other models. Open the **Harnesses** tab (palette: Harnesses; `cmd-shift-h` if install.sh found the key free; or "Manage harnesses ↗" in Swarm's Config), press **+ New virtual harness**, fill it in, **Test connection**, **Save**. One TOML file per harness:
+A virtual harness is a saved launch profile: Claude Code (or Codex) run against another endpoint with other models. Open the **Harnesses** tab (the button in the sidebar footer, right of Usage; palette: Harnesses; `cmd-shift-h` if install.sh found the key free; or "Manage harnesses ↗" in Swarm's Config), press **+ New virtual harness**, fill it in, **Test connection**, **Save**. One TOML file per harness:
 
 ```toml
 name = "claude-qwen"

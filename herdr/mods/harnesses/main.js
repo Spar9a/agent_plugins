@@ -3,11 +3,12 @@
 // built-in and virtual harnesses, edits one, fetches its models, tests the connection, shows where
 // it is linked (swarm roles, templates, running swarms, agent panes) and opens an agent with it.
 // Every write goes through the CLI; the mod never sees an API key. Opened with
-// tab.new {name: "Harnesses", mod: "harnesses"}; props: { harness?: name } preselects one.
+// tab.new {name: "Harnesses", mod: "harnesses"}; props: { harness?: name } preselects one;
+// { view: "button" } is the sidebar footer button that opens (or focuses) the tab.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { run, theme, props, home, exec, watchFolder, notify, setShared, checking } from "herdr";
+import { run, theme, props, home, exec, watchFolder, notify, setShared, checking, panes } from "herdr";
 import { BASES, varsFor, listRows, linkLines, draftFromHarness, draftToJson, emptyDraft, hostOf } from "./logic.js";
 
 const LEFT = 300; // px: the list column, as in the design's artboard D
@@ -30,7 +31,7 @@ export default class Harnesses extends View {
     this.blocked = null; // { lines, options } while a linked harness is being deleted
     this.busy = false;
     this.scroll = ScrollHandle.new();
-    if (checking()) return;
+    if (checking() || props()?.view === "button") return;
     cx.spawn(async (cx) => { await this.load(); if (this.selected && this.selected !== "__new__") this.select(cx, this.selected); cx.notify(); });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -398,8 +399,22 @@ export default class Harnesses extends View {
         .child(this.link(t, "blocked-cancel", "Cancel", (_e, cx) => { this.blocked = null; this.confirm = null; cx.notify(); })));
   }
 
+  /** A footer-sized button: focuses the open Harnesses tab, or opens one. */
+  launcher(t) {
+    return h_flex().size_full().items_center().justify_center().border_t(1).border_color(t.border)
+      .child(div().id("harnesses-open").size(28).rounded(7).flex().items_center().justify_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover)).tooltip("Harnesses")
+        .on_click(() => {
+          const open = panes().find((p) => p.mod === "harnesses");
+          if (open) run("pane.focus", { pane: open.pane });
+          else run("tab.new", { name: "Harnesses", mod: "harnesses" });
+        })
+        .child(svg("mods/harnesses/icon.svg").size(15).text_color(t.muted)));
+  }
+
   render(_cx) {
     const t = theme();
+    if (props()?.view === "button") return this.launcher(t);
     return h_flex().id("root").size_full().min_h(0).items_start().bg(t.surface).text_color(t.foreground)
       .child(this.listView(t))
       .child(this.editor(t));

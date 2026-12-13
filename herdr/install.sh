@@ -5,7 +5,7 @@
 #   the usage CLI      -> ~/.local/share/herdr-usage, linked as ~/.local/bin/herdr-usage
 #   the /swarm skill   -> $CLAUDE_CONFIG_DIR (default ~/.claude)/skills/swarm
 #   the Harnesses mod  -> mods/harnesses, and its CLI -> ~/.local/bin/herdr-harness
-#   a "Swarm" row above the sidebar footer of your personal layout (clones `main` as `main-swarm` if you use a shipped one)
+#   a "Swarm" row above the sidebar footer and a Harnesses button in it, in your personal layout (clones `main` as `main-swarm` if you use a shipped one)
 #   cmd-shift-h (ctrl-shift-h off macOS) -> the Harnesses tab, when that key is free in keys.json
 # Safe to run again. Pass --no-layout to leave layouts alone, --no-keys to leave keys.json alone.
 set -eu
@@ -48,9 +48,11 @@ if command -v herdr-app >/dev/null 2>&1; then
     target="$herdr_home/layouts/${active:-main}.json"
     if [ -n "$active" ] && node -e 'const l=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(l.cloned_from?0:1)' "$target" 2>/dev/null; then
       "$bin/swarm" layout add-sidebar --layout "$target"
+      "$bin/herdr-harness" layout add-button --layout "$target"
     elif [ -n "$active" ]; then
       if [ ! -f "$herdr_home/layouts/main-swarm.json" ]; then herdr-app do layout.clone '{"name":"main","as":"main-swarm"}' >/dev/null; fi
       "$bin/swarm" layout add-sidebar --layout "$herdr_home/layouts/main-swarm.json"
+      "$bin/herdr-harness" layout add-button --layout "$herdr_home/layouts/main-swarm.json"
       herdr-app do layout.switch '{"name":"main-swarm"}' >/dev/null
       echo "install.sh: switched to the layout main-swarm (a clone of main with the Swarm row); ctrl-shift-l cycles layouts."
     else

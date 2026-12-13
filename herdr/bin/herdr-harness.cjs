@@ -699,9 +699,51 @@ async function cmdTest(pos, flags) {
   return text;
 }
 
+// ---------------------------------------------------------------- layout: a footer button
+
+const FOOTER_BUTTON = { id: "harnesses-button", type: "block", size: { px: 34 }, content: { mod: "harnesses", props: { view: "button" } } };
+
+function findNode(node, id, parent = null) {
+  if (node?.id === id) return { node, parent };
+  for (const c of node?.children ?? []) { const f = findNode(c, id, node); if (f) return f; }
+  return null;
+}
+
+/** add-button | rm-button --layout <file>: a Harnesses button in the sidebar footer row of a personal layout. */
+function cmdLayout(pos, flags) {
+  const [sub] = pos;
+  const file = flags.layout ? String(flags.layout) : null;
+  if (!file || (sub !== "add-button" && sub !== "rm-button")) throw new Usage("usage: herdr-harness layout add-button|rm-button --layout <layouts/<name>.json>");
+  if (!fs.existsSync(file)) throw new Usage(`no layout file ${file}`);
+  let layout;
+  try { layout = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { throw new Usage(`${file} is not valid JSON: ${e.message}`); }
+  if (!layout.cloned_from) throw new Usage(`${path.basename(file)} is a shipped layout; Herdr replaces it on start. Clone it first: herdr-app do layout.clone '{"name":"main","as":"main-swarm"}'`);
+  const save = () => fs.writeFileSync(file, JSON.stringify(layout, null, 2) + "\n");
+  const have = findNode(layout, "harnesses-button");
+  if (sub === "rm-button") {
+    if (!have) return `${path.basename(file)}: no Harnesses button to remove`;
+    have.parent.children.splice(have.parent.children.indexOf(have.node), 1);
+    save();
+    return `${path.basename(file)}: Harnesses button removed`;
+  }
+  if (have) return `${path.basename(file)}: the Harnesses button is already there`;
+  let row = findNode(layout, "sidebar-footer-row")?.node;
+  if (!row) {
+    // A plain footer block becomes a row holding it and the button, the way the Usage button is added.
+    const foot = findNode(layout, "sidebar-footer");
+    if (!foot?.parent) throw new Usage(`${path.basename(file)} has no sidebar footer to put the button in`);
+    row = { id: "sidebar-footer-row", type: "row", size: foot.node.size ?? { px: 32 }, resizable: false, children: [{ ...foot.node, size: { weight: 1 } }] };
+    foot.parent.children[foot.parent.children.indexOf(foot.node)] = row;
+  }
+  row.children = row.children ?? [];
+  row.children.push(JSON.parse(JSON.stringify(FOOTER_BUTTON)));
+  save();
+  return `${path.basename(file)}: Harnesses button added to the sidebar footer`;
+}
+
 // ---------------------------------------------------------------- argv and main
 
-const VALUE_FLAGS = new Set(["to", "as"]);
+const VALUE_FLAGS = new Set(["to", "as", "layout"]);
 /** --flag value for VALUE_FLAGS; --json takes a value only when the next argument is JSON; everything after -- is `rest`. */
 function parseArgv(argv) {
   const pos = [], flags = {};
@@ -732,11 +774,12 @@ const HELP = `herdr-harness — virtual harnesses: a base harness (claude, codex
   exec <name> [-- flags]             resolve the key, export the env, run the base binary
   test <name|--json draft> [--json]  one minimal request to the main model
   models <name|--json draft> [--json]  the endpoint's model list
+  layout add-button|rm-button --layout <file>  a Harnesses button in a personal layout's sidebar footer
 
 Files: ${harnessesHome()}/<name>.toml (HERDR_HARNESSES_HOME overrides). Keys are never stored:
 api_key = { from = "env", name = "VAR" } | { from = "keychain", item = "service" } | { from = "none" }.`;
 
-const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, exec: cmdExec, test: cmdTest, models: cmdModels, help: () => HELP };
+const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, exec: cmdExec, test: cmdTest, models: cmdModels, layout: cmdLayout, help: () => HELP };
 
 function main(argv = process.argv.slice(2)) {
   const { pos, flags } = parseArgv(argv);

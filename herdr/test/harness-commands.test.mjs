@@ -408,3 +408,52 @@ test("exec drops an inherited ANTHROPIC_API_KEY when the harness brings its own 
   const r2 = run(["exec", "claude-qwen"], execEnv({ ANTHROPIC_API_KEY: "sk-real" }));
   assert.match(r2.stdout, /^ANTHROPIC_API_KEY=sk-real$/m, "with no key source the inherited login is what the user asked for");
 });
+
+// ---------------------------------------------------------------- layout: footer button
+
+const layoutWith = (footer) => ({ id: "root", type: "row", cloned_from: { name: "main", version: "0.1.21" }, children: [
+  { id: "sidebar", type: "column", size: { px: 268 }, children: [{ id: "sidebar-top", type: "block" }, { id: "sidebar-lists", type: "column", children: [] }, footer] },
+  { id: "work", type: "column", children: [] } ] });
+const FOOT = { id: "sidebar-footer", type: "block", size: { px: 32 }, content: { mod: "sheet-side", props: { part: "foot" } } };
+const ROW = { id: "sidebar-footer-row", type: "row", size: { px: 32 }, resizable: false, children: [{ ...FOOT, size: { weight: 1 } }, { id: "usage-button", type: "block", size: { px: 34 }, content: { mod: "usage", props: { view: "button" } } }] };
+const findIn = (node, id) => node.id === id ? node : (node.children ?? []).map((c) => findIn(c, id)).find(Boolean);
+const BUTTON = { id: "harnesses-button", type: "block", size: { px: 34 }, content: { mod: "harnesses", props: { view: "button" } } };
+
+test("layout add-button appends to an existing footer row, once; rm-button removes it", () => {
+  const f = path.join(tmp, "main-usage.json");
+  fs.writeFileSync(f, JSON.stringify(layoutWith(ROW)));
+  assert.match(ok(["layout", "add-button", "--layout", f]), /added/);
+  let row = findIn(JSON.parse(fs.readFileSync(f, "utf8")), "sidebar-footer-row");
+  assert.deepEqual(row.children.map((c) => c.id), ["sidebar-footer", "usage-button", "harnesses-button"]);
+  assert.deepEqual(row.children[2], BUTTON);
+  assert.match(ok(["layout", "add-button", "--layout", f]), /already there/);
+  assert.equal(findIn(JSON.parse(fs.readFileSync(f, "utf8")), "sidebar-footer-row").children.length, 3);
+  assert.match(ok(["layout", "rm-button", "--layout", f]), /removed/);
+  row = findIn(JSON.parse(fs.readFileSync(f, "utf8")), "sidebar-footer-row");
+  assert.deepEqual(row.children.map((c) => c.id), ["sidebar-footer", "usage-button"]);
+  assert.match(ok(["layout", "rm-button", "--layout", f]), /no Harnesses button/);
+});
+
+test("layout add-button wraps a bare footer block into a row, like the Usage button does", () => {
+  const f = path.join(tmp, "main-swarm.json");
+  fs.writeFileSync(f, JSON.stringify(layoutWith(FOOT)));
+  ok(["layout", "add-button", "--layout", f]);
+  const l = JSON.parse(fs.readFileSync(f, "utf8"));
+  const row = findIn(l, "sidebar-footer-row");
+  assert.deepEqual(row.size, { px: 32 }); assert.equal(row.resizable, false);
+  assert.deepEqual(row.children.map((c) => c.id), ["sidebar-footer", "harnesses-button"]);
+  assert.deepEqual(row.children[0].size, { weight: 1 });
+  assert.deepEqual(findIn(l, "sidebar").children.map((c) => c.id), ["sidebar-top", "sidebar-lists", "sidebar-footer-row"]);
+});
+
+test("layout add-button refuses shipped layouts and layouts without a footer", () => {
+  const f = path.join(tmp, "main.json");
+  const shipped = layoutWith(ROW); delete shipped.cloned_from;
+  fs.writeFileSync(f, JSON.stringify(shipped));
+  let r = run(["layout", "add-button", "--layout", f]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /shipped/);
+  fs.writeFileSync(f, JSON.stringify({ ...layoutWith(ROW), children: [] }));
+  r = run(["layout", "add-button", "--layout", f]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /footer/);
+  assert.equal(run(["layout", "add-button"]).status, 2);
+});

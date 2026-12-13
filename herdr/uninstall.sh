@@ -6,6 +6,7 @@ claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 for f in "$herdr_home"/layouts/*.json; do
   [ -f "$f" ] || continue
   if [ -x "$HOME/.local/bin/swarm" ]; then "$HOME/.local/bin/swarm" layout rm-sidebar --layout "$f" 2>/dev/null | grep -v "no Swarm row\|shipped\|no \"sidebar\"" || true; fi
+  if [ -x "$HOME/.local/bin/herdr-harness" ]; then "$HOME/.local/bin/herdr-harness" layout rm-button --layout "$f" 2>/dev/null | grep -v "no Harnesses button\|shipped" || true; fi
 done
 # The Harnesses key and the agent-menu entries herdr-harness wrote; the harness files in ~/.herdr/harnesses are kept.
 node - "$herdr_home" <<'JS' || true
