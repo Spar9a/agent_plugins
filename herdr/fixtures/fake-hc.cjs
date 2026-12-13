@@ -16,7 +16,8 @@ switch (cmd) {
     const want = [];
     for (let i = 0; i < plain.length; i++) if (plain[i] === "--label") want.push(plain[++i]);
     const ts = state.terminals.filter((t) => want.every((kv) => { const [k, v] = kv.split("="); return t.labels?.[k] === v; }));
-    out({ terminals: ts }); break;
+    // Like the real hc: ls is a summary without labels or status objects; `get` has them.
+    out({ terminals: ts.map(({ labels, status, ...rest }) => ({ ...rest, status: typeof status === "string" ? status : status?.state })) }); break;
   }
   case "send": { const t = find(plain[0]); if (!t || (state.sendFail ?? []).includes(t.address)) { process.stderr.write("blocked\n"); process.exit(1); } out({ sent: true }); break; }
   case "run": {

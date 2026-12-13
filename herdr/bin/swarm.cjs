@@ -150,10 +150,11 @@ function toMember(t) {
   return { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, address: t.address, status: statusWord(t) ?? null, since: t.status_ms ?? null, live: true };
 }
 
+/** `hc ls` is a summary without labels; `hc get` has labels and the status object. */
 function liveMembers(id) {
   const r = hc(["ls", "--label", `swarm=${id}`]);
-  const ts = r.data?.terminals ?? [];
-  return ts.filter((t) => t.labels?.["swarm.name"]).map(toMember);
+  const ts = (r.data?.terminals ?? []).filter((t) => t.state !== "finished");
+  return ts.map((t) => hc(["get", t.address]).data).filter((t) => t?.labels?.["swarm.name"]).map(toMember);
 }
 
 function allMembers(id) {
@@ -417,6 +418,7 @@ function cmdOpen(_pos, flags) {
   for (const s of ls?.spaces ?? []) for (const t of s.tabs ?? []) for (const x of t.terminals ?? []) if (x.terminal === me) pane = x.pane;
   const cmd = pane ? ["do", "pane.split", JSON.stringify({ direction: "right", pane, mod: "swarm", props })] : ["do", "tab.new", JSON.stringify({ name: "Swarm", mod: "swarm", props })];
   const r = herdrApp(cmd);
+  if (r?.pane) herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]);
   if (!r || r.error) return `Herdr window not reachable (${r?.error ?? "no window"}); the swarm still runs. Open later with: herdr-app do tab.new --name Swarm --mod swarm --props '${JSON.stringify(props)}'`;
   return `opened the Swarm panel${pane ? " beside this terminal" : " as a tab"}`;
 }

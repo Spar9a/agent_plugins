@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Swarm",
+  "size": 380,
+  "palette": [
+    { "title": "Swarm board", "command": "mod.open", "args": { "name": "swarm" }, "words": "agents workers board" }
+  ]
+}
