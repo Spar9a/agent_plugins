@@ -8,7 +8,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { terminals, panes, focused, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
-import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent, harnessChips, branchLine, mergeable, branchColor, graphLayout, elbow, NODE_W, NODE_H } from "./logic.js";
+import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent, harnessChips, branchLine, mergeable, branchColor, graphLayout, elbow, NODE_W, NODE_H, nextName, withNode, withoutNode, setReports, toggleEdge, setMember, planFromRosterLite, planToGraph, edgeStyle, connector } from "./logic.js";
 
 const WIDE = 800; // px: a tab's width, where the board and the members column sit side by side
 const SIDE = 380; // px: the members column
@@ -76,7 +76,10 @@ export default class Swarm extends View {
       worktrees: true,
       ownTab: true,
       starting: false,
+      plan: null,
     };
+    this.pe = { pos: {}, pan: { x: 0, y: 0 }, zoom: 1, selected: null, drag: null, panning: null, inputs: null, tplName: null };
+    this.livePlan = null;
     this.form.task.on("change", (_e, cx) => cx.notify());
     this.form.folder.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
@@ -123,6 +126,7 @@ export default class Swarm extends View {
     const txt = this.current ? await readTextFile(`${this.root}/${this.current}/board.jsonl`) : null;
     this.board = parseBoard(txt ?? "");
     await this.loadBranches();
+    await this.loadPlan();
     if (this.seenAtOpen === null) this.seenAtOpen = this.seen();
     if (this.board.posts.length !== before && this.follow) this.toEnd();
   }
@@ -135,6 +139,12 @@ export default class Swarm extends View {
       const r = await this.cli(["branches", "--swarm", meta.id, "--json"]);
       this.branches = r.code === 0 ? JSON.parse(r.stdout) : null;
     } catch { this.branches = null; }
+  }
+
+  async loadPlan() {
+    const meta = this.meta();
+    if (!meta) { this.livePlan = null; return; }
+    try { const r = await this.cli(["plan", "--swarm", meta.id, "--json"]); this.livePlan = r.code === 0 ? JSON.parse(r.stdout) : null; } catch { this.livePlan = null; }
   }
 
   branchOf(name) { return this.branches?.members?.find((b) => b.name === name) ?? null; }
@@ -225,17 +235,16 @@ export default class Swarm extends View {
     const task = this.form.task.value().trim();
     if (!task || this.form.starting) return;
     const folder = this.form.folder.value().trim() || this.lastCwd || home();
-    const rows = this.rosterRows();
-    const roster = rows ? rosterArg(rows) : "";
-    // An emptied roster means "coordinator alone": the solo template says so without a roster flag.
-    const shape = rows && !roster ? ["--template", "solo"] : [...(this.form.template ? ["--template", this.form.template] : []), ...(roster ? ["--roster", roster] : [])];
+    const plan = this.currentPlan();
+    // The canvas is the roster: an empty plan means the coordinator works alone.
+    const shape = plan.members.length ? [...(this.form.template ? ["--template", this.form.template] : []), "--plan", JSON.stringify(plan)] : ["--template", "solo"];
     const args = ["start", task, "--cwd", folder, ...shape, ...(this.form.harnessAll ? ["--harness-all", this.form.harnessAll] : []), ...(this.form.worktrees ? [] : ["--no-worktrees"]), ...(this.form.ownTab ? [] : ["--no-tab"])];
     this.form.starting = true;
     cx.spawn(async (cx) => {
       try {
         const r = await this.cli(args);
         if (r.code !== 0) notify({ title: "Swarm: could not start", body: (r.stderr || r.stdout).trim(), level: "error" });
-        else { this.form.task.set_value(""); this.form.roster = null; this.current = null; this.mainView = "board"; this.side = "members"; this.tab = "board"; notify({ title: "Swarm started", body: r.stdout.split("\n")[1] ?? "", level: "success" }); }
+        else { this.form.task.set_value(""); this.form.roster = null; this.form.plan = null; this.pe.selected = null; this.current = null; this.mainView = "board"; this.side = "members"; this.tab = "board"; notify({ title: "Swarm started", body: r.stdout.split("\n")[1] ?? "", level: "success" }); }
       } catch (e) {
         notify({ title: "Swarm: could not start", body: String(e.message ?? e), level: "error" });
       }
@@ -509,6 +518,140 @@ export default class Swarm extends View {
         .when(unmerged > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`${unmerged} branch${unmerged === 1 ? "" : "es"} not merged`))));
   }
 
+  // ---------------------------------------------------------------- plan editor (New swarm canvas)
+
+  currentPlan() {
+    if (this.form.plan) return this.form.plan;
+    const tp = this.config.templates.find((x) => x.name === this.form.template);
+    return tp ? (tp.plan ?? planFromRosterLite(tp.roster)) : { members: [], edges: [] };
+  }
+
+  setPlan(cx, plan) {
+    this.form.plan = plan;
+    if (this.pe.selected && !plan.members.some((m) => m.name === this.pe.selected)) this.selectNode(cx, null);
+    cx.notify();
+  }
+
+  selectNode(cx, name) {
+    const pe = this.pe;
+    if (pe.inputs) { for (const k of ["name", "goal", "model"]) { try { pe.inputs[k].release(); } catch { /* released */ } } pe.inputs = null; }
+    pe.selected = name;
+    if (!name) return;
+    const m = this.currentPlan().members.find((x) => x.name === name);
+    if (!m) { pe.selected = null; return; }
+    const mk = (placeholder, value) => { const st = InputState.new({ placeholder, value: value ?? "" }); return st; };
+    pe.inputs = { name: mk("name", m.name), goal: mk("one line: what this member is for (the coordinator writes the brief)", m.goal), model: mk("model (empty: the harness default)", m.model) };
+    pe.inputs.name.on("submit", (_e, cx) => { const next = pe.inputs.name.value().trim(); const plan = setMember(this.currentPlan(), pe.selected, { name: next }); const renamed = plan.members.find((x) => x.name === next); this.form.plan = plan; if (renamed) { pe.pos[next] = pe.pos[pe.selected]; pe.selected = next; } cx.notify(); });
+    pe.inputs.goal.on("change", (_e, cx) => { this.form.plan = setMember(this.currentPlan(), pe.selected, { goal: pe.inputs.goal.value() }); cx.notify(); });
+    pe.inputs.model.on("change", (_e, cx) => { this.form.plan = setMember(this.currentPlan(), pe.selected, { model: pe.inputs.model.value().trim() }); cx.notify(); });
+  }
+
+  planEditor(t) {
+    const plan = this.currentPlan();
+    const pe = this.pe;
+    const z = pe.zoom;
+    const roles = this.config.roles.filter((r) => r.name !== "coordinator");
+    const { nodes, links } = planToGraph(plan, []);
+    const { pos, edges } = graphLayout(nodes, pe.pos, { x0: 24, y0: 20, indent: 48, gapY: 14 });
+    const at = (p) => ({ x: pe.pan.x + p.x * z, y: pe.pan.y + p.y * z });
+    const W = NODE_W * z, H = 70 * z;
+    const edgeEls = edges.map(({ from, to }) => { const e = elbow(at(pos[from]), at(pos[to]), W, H); return div().absolute().left(e.left).top(e.top).w(e.width).h(e.height).border_l(1).border_b(1).border_color(t.accent + "66").rounded_bl(10 * z); });
+    const linkEls = links.flatMap((l) => this.linkEls(t, l, at(pos[l.from]), at(pos[l.to]), W, H, z));
+    const cards = nodes.map((n) => this.planCard(t, n, at(pos[n.name]), W, H, z));
+    const canvas = div().id("plan-canvas").relative().w_full().h(480).overflow_hidden().rounded(8).border_1().border_color(t.border).bg(t.background)
+      .on_mouse_down("left", (e, cx) => { pe.panning = { start: e.position, orig: { ...pe.pan } }; this.selectNode(cx, null); cx.notify(); })
+      .on_window_mouse_move((e, cx) => {
+        if (pe.drag) { const d = pe.drag; const dx = (e.position.x - d.start.x) / z, dy = (e.position.y - d.start.y) / z; if (Math.abs(dx) + Math.abs(dy) > 3) d.moved = true; pe.pos[d.name] = { x: d.orig.x + dx, y: d.orig.y + dy }; cx.notify(); }
+        else if (pe.panning) { const p = pe.panning; pe.pan = { x: p.orig.x + (e.position.x - p.start.x), y: p.orig.y + (e.position.y - p.start.y) }; cx.notify(); }
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (pe.drag) { if (!pe.drag.moved && pe.drag.name !== "coordinator") this.selectNode(cx, pe.selected === pe.drag.name ? null : pe.drag.name); pe.drag = null; cx.notify(); }
+        if (pe.panning) { pe.panning = null; cx.notify(); }
+      })
+      .on_scroll_wheel((e, cx) => { pe.pan = { x: pe.pan.x + e.delta.x, y: pe.pan.y + e.delta.y }; cx.notify(); })
+      .on_pinch((e, cx) => { pe.zoom = Math.min(1.5, Math.max(0.6, pe.zoom * (1 + e.delta))); cx.notify(); })
+      .children(edgeEls).children(linkEls).children(cards)
+      .when(plan.members.length === 0, (el) => el.child(div().absolute().left(24).top(20 + H + 18).text_size(11.5).text_color(t.dim).child("Add members with the role chips above; connect them in the panel below. Empty: the coordinator works alone.")))
+      .child(h_flex().absolute().right(10).bottom(8).gap(4).items_center()
+        .child(div().text_size(10.5).text_color(t.dim).child(`${Math.round(z * 100)}%`))
+        .child(this.button(t, "pe-fit", "⤢", "plain", (_e, cx) => { pe.pan = { x: 0, y: 0 }; pe.zoom = 1; pe.pos = {}; cx.notify(); }, true)));
+    return v_flex().gap(8)
+      .child(h_flex().flex_wrap().gap(6).items_center()
+        .child(div().text_size(11).text_color(t.dim).child("add:"))
+        .children(roles.map((r) => this.chip(t, `pe-add-${r.name}`, `+ ${r.name}`, false, (_e, cx) => { const next = withNode(plan, r.name, { harness: "" }); this.setPlan(cx, next); this.selectNode(cx, next.members[next.members.length - 1].name); }, r.description)))
+        .child(div().flex_1())
+        .child(div().text_size(10.5).text_color(t.dim).child("lines: reports to · verifies · merges")))
+      .child(canvas)
+      .when(Boolean(pe.selected) && Boolean(pe.inputs), (el) => el.child(this.planNodePanel(t, plan)))
+      .child(this.templateSaveRow(t, plan));
+  }
+
+  linkEls(t, l, a, b, W, H, z) {
+    const st = edgeStyle(l.kind);
+    const color = t[st.color] + "99";
+    const c = connector(a, b, W, H);
+    const right = c.side === "right";
+    let line = div().absolute().left(c.left).top(c.top).w(c.width).h(c.height).border_color(color);
+    line = right ? (c.down ? line.border_t(1).border_r(1).rounded_tr(10 * z) : line.border_b(1).border_r(1).rounded_br(10 * z)) : (c.down ? line.border_t(1).border_l(1).rounded_tl(10 * z) : line.border_b(1).border_l(1).rounded_bl(10 * z));
+    const stub = div().absolute().left(c.stubLeft).top(c.stubTop).w(c.stubWidth).h(1).bg(color);
+    const label = div().absolute().left(right ? c.left + c.width - 28 * z : c.left - 6).top(c.top + c.height / 2 - 8).px(4).h(14).rounded(4).bg(t.surface).border_1().border_color(color).text_size(8.5 * z).text_color(t[st.color]).flex().items_center().child(st.label);
+    return [line, stub, label];
+  }
+
+  planCard(t, n, p, W, H, z) {
+    const pe = this.pe;
+    const on = pe.selected === n.name;
+    const fs = (v) => v * z;
+    const isC = n.name === "coordinator";
+    return v_flex().id(`pc-${n.name}`).absolute().left(p.x).top(p.y).w(W).h(H).px(fs(10)).py(fs(7)).gap(fs(2)).rounded(fs(10)).cursor_pointer()
+      .bg(t.surface).border_1().border_color(on ? t.accent : isC ? t.accent + "66" : t.border)
+      .on_mouse_down("left", (e, cx) => { pe.drag = { name: n.name, start: e.position, orig: { ...(pe.pos[n.name] ?? { x: (p.x - pe.pan.x) / pe.zoom, y: (p.y - pe.pan.y) / pe.zoom }) }, moved: false }; cx.stop_propagation(); })
+      .child(h_flex().gap(fs(6)).items_center()
+        .child(this.dot(t, n.name, fs(7)))
+        .child(div().text_size(fs(12.5)).font_semibold().truncate().child(`@${n.name}`))
+        .child(div().flex_1())
+        .child(this.pill(t, n.role, isC ? t.accent : t.muted))
+        .when(!isC, (el) => el.child(div().id(`pc-rm-${n.name}`).text_size(fs(12)).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.blocked)).on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.setPlan(cx, withoutNode(this.currentPlan(), n.name)); }).child("×"))))
+      .child(div().text_size(fs(10.5)).text_color(t.dim).truncate().child(isC ? "starts first, briefs the members" : [n.harness || "role harness", n.model].filter(Boolean).join(" · ")))
+      .when(Boolean(n.goal), (el) => el.child(div().text_size(fs(10.5)).text_color(t.muted).truncate().child(n.goal)));
+  }
+
+  planNodePanel(t, plan) {
+    const pe = this.pe;
+    const name = pe.selected;
+    const m = plan.members.find((x) => x.name === name);
+    if (!m) return div();
+    const others = ["coordinator", ...plan.members.filter((x) => x.name !== name).map((x) => x.name)];
+    const reportsTo = plan.edges.find((e) => e.from === name && e.kind === "reports")?.to ?? "coordinator";
+    const has = (to, kind) => plan.edges.some((e) => e.from === name && e.to === to && e.kind === kind);
+    const row = (label, el) => h_flex().gap(8).items_center().child(div().w(84).text_size(11).text_color(t.dim).child(label)).child(el);
+    return v_flex().px(10).py(8).gap(7).rounded(8).bg(t.raised).border_1().border_color(t.border)
+      .child(h_flex().gap(8).items_center()
+        .child(this.textInput(t, pe.inputs.name).w(200))
+        .child(div().text_size(10.5).text_color(t.dim).child("Enter renames"))
+        .child(div().flex_1())
+        .child(this.button(t, "pe-remove", "Remove", "danger", (_e, cx) => this.setPlan(cx, withoutNode(plan, name)), true)))
+      .child(row("Role", h_flex().flex_wrap().gap(4).children(this.config.roles.filter((r) => r.name !== "coordinator").map((r) => this.chip(t, `pe-role-${r.name}`, r.name, m.role === r.name, (_e, cx) => this.setPlan(cx, setMember(plan, name, { role: r.name })))))))
+      .child(row("Harness", h_flex().flex_wrap().gap(4)
+        .child(this.chip(t, "pe-h-default", "role default", !m.harness, (_e, cx) => this.setPlan(cx, setMember(plan, name, { harness: "" }))))
+        .children(this.config.harnesses.map((h) => this.chip(t, `pe-h-${h.name}`, h.name, m.harness === h.name, (_e, cx) => this.setPlan(cx, setMember(plan, name, { harness: h.name })), h.virtual ? `${h.base} → ${h.host}` : h.command)))))
+      .child(row("Model", this.textInput(t, pe.inputs.model).flex_1()))
+      .child(row("Goal", this.textInput(t, pe.inputs.goal).flex_1()))
+      .child(row("Reports to", h_flex().flex_wrap().gap(4).children(others.map((o) => this.chip(t, `pe-rep-${o}`, o, reportsTo === o, (_e, cx) => this.setPlan(cx, setReports(plan, name, o)))))))
+      .child(row("Verified by", h_flex().flex_wrap().gap(4).children(others.filter((o) => o !== "coordinator").map((o) => this.chip(t, `pe-ver-${o}`, o, has(o, "verifies"), (_e, cx) => this.setPlan(cx, toggleEdge(plan, name, o, "verifies")))))
+        .when(others.length <= 1, (el) => el.child(div().text_size(10.5).text_color(t.dim).child("add another member first")))))
+      .child(row("Merged by", h_flex().flex_wrap().gap(4).children(others.filter((o) => o !== "coordinator").map((o) => this.chip(t, `pe-mrg-${o}`, o, has(o, "merges"), (_e, cx) => this.setPlan(cx, toggleEdge(plan, name, o, "merges")))))));
+  }
+
+  templateSaveRow(t, plan) {
+    const pe = this.pe;
+    if (!pe.tplName) return h_flex().child(div().id("pe-save").text_size(10.5).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click((_e, cx) => { pe.tplName = InputState.new({ placeholder: "template name", value: this.form.template && this.config.templates.find((x) => x.name === this.form.template)?.source === "custom" ? this.form.template : "" }); pe.tplName.on("change", (_e, cx) => cx.notify()); cx.timer.after(50, () => pe.tplName?.focus()); cx.notify(); }).child("Save as template"));
+    return h_flex().gap(6).items_center()
+      .child(this.textInput(t, pe.tplName).w(220))
+      .child(this.button(t, "pe-save-go", "Save", "primary", (_e, cx) => { const n = pe.tplName.value().trim(); if (!n) return; this.act(cx, ["templates", "set", n, "--json", JSON.stringify({ description: `${plan.members.length} members, designed on the canvas`, plan })], { title: `Template ${n}`, done: `${n} saved`, then: () => { this.form.template = n; this.form.plan = null; pe.tplName = null; } }); }, true))
+      .child(this.button(t, "pe-save-cancel", "Cancel", "plain", (_e, cx) => { pe.tplName = null; cx.notify(); }, true));
+  }
+
   // ---------------------------------------------------------------- graph (spike: a Fleet-style canvas of one swarm)
 
   loadGraph(id) {
@@ -538,7 +681,8 @@ export default class Swarm extends View {
     this.loadGraph(meta.id);
     const g = this.graph;
     const z = g.zoom;
-    const nodes = this.graphNodes(meta, groups);
+    const liveNodes = this.graphNodes(meta, groups);
+    const { nodes, links } = this.livePlan ? planToGraph(this.livePlan, liveNodes) : { nodes: liveNodes, links: [] };
     const { pos, edges } = graphLayout(nodes, g.pos);
     const at = (p) => ({ x: g.pan.x + p.x * z, y: g.pan.y + p.y * z });
     const W = NODE_W * z, H = NODE_H * z;
@@ -549,6 +693,7 @@ export default class Swarm extends View {
       const e = elbow(at(pos[from]), at(pos[to]), W, H);
       return div().absolute().left(e.left).top(e.top).w(e.width).h(e.height).border_l(1).border_b(1).border_color(t.accent + "66").rounded_bl(10 * z);
     });
+    const linkEls = links.flatMap((l) => pos[l.from] && pos[l.to] ? this.linkEls(t, l, at(pos[l.from]), at(pos[l.to]), W, H, z) : []);
     const cards = nodes.map((m) => this.graphCard(t, m, meta, at(pos[m.name]), W, H, z));
     return div().id("graph").relative().flex_1().min_h(0).overflow_hidden().bg(t.background)
       .on_size_change((size, _cx) => { g.size = size; })
@@ -564,6 +709,7 @@ export default class Swarm extends View {
       .on_scroll_wheel((e, cx) => { g.pan = { x: g.pan.x + e.delta.x, y: g.pan.y + e.delta.y }; cx.notify(); })
       .on_pinch((e, cx) => { g.zoom = Math.min(1.6, Math.max(0.5, g.zoom * (1 + e.delta))); cx.notify(); })
       .children(edgeEls)
+      .children(linkEls)
       .children(cards)
       .child(h_flex().absolute().left(14).bottom(12).h(30).px(10).gap(10).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border).text_size(11.5)
         .child(div().text_color(t.working).child(`${running} running`))
@@ -580,8 +726,8 @@ export default class Swarm extends View {
   graphCard(t, m, meta, p, W, H, z) {
     const g = this.graph;
     const on = g.selected === m.name;
-    const word = m.live ? WORDS[m.status] ?? m.status ?? "starting" : "retired";
-    const color = m.live ? t[STATUS_COLOR[m.status]] ?? t.dim : t.dim;
+    const word = m.planned ? "planned" : m.live ? WORDS[m.status] ?? m.status ?? "starting" : "retired";
+    const color = m.planned ? t.dim : m.live ? t[STATUS_COLOR[m.status]] ?? t.dim : t.dim;
     const b = this.branchOf(m.name);
     const active = ACTIVE.has(meta.status);
     const fs = (n) => n * z;
@@ -592,6 +738,7 @@ export default class Swarm extends View {
       .when(active && m.live && m.status === "blocked", (el) => el.child(this.button(t, `g-approve-${m.name}`, "Approve", "accent", (_e, cx) => this.act(cx, ["approve", "--swarm", meta.id, m.name], { title: `@${m.name}` }), true)));
     return v_flex().id(`g-${m.name}`).absolute().left(p.x).top(p.y).w(W).min_h(H).px(fs(12)).py(fs(10)).gap(fs(3)).rounded(fs(12)).cursor_pointer()
       .bg(t.surface).border_1().border_color(on ? t.accent : m.status === "blocked" ? t.blocked + "99" : m.status === "working" ? t.working + "66" : t.border)
+      .when(Boolean(m.planned), (el) => el.opacity(0.55))
       .shadow_md()
       .on_mouse_down("left", (e, cx) => { g.drag = { name: m.name, start: e.position, orig: { ...(g.pos[m.name] ?? p0(this, m.name, p, g)) }, moved: false }; cx.stop_propagation(); })
       .child(h_flex().gap(fs(6)).items_center()
@@ -601,7 +748,7 @@ export default class Swarm extends View {
         .when(m.role !== "worker", (el) => el.child(this.pill(t, m.role, m.role === "coordinator" ? t.accent : t.muted)))
         .child(div().id(`g-peek-${m.name}`).text_size(fs(12)).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.open(m); }).child("↗")))
       .child(div().text_size(fs(13.5)).font_semibold().truncate().text_color(m.live ? t.foreground : t.dim).child(`@${m.name}`))
-      .child(div().text_size(fs(11.5)).text_color(t.muted).truncate().child(m.task || (m.live ? "—" : `retired${m.reason ? `: ${m.reason}` : ""}`)))
+      .child(div().text_size(fs(11.5)).text_color(t.muted).truncate().child(m.planned ? (m.goal || "not started yet") : m.task || (m.live ? "—" : `retired${m.reason ? `: ${m.reason}` : ""}`)))
       .child(h_flex().pt(fs(4)).gap(fs(6)).items_center().border_t(1).border_color(t.border)
         .child(div().text_size(fs(10.5)).text_color(t.dim).truncate().child([m.harness, m.model].filter(Boolean).join(" · ") || "—"))
         .child(div().flex_1())
@@ -668,7 +815,7 @@ export default class Swarm extends View {
       .child(this.button(t, `minus-${r.role}`, "−", "plain", setCount(r.role, -1), true))
       .child(div().w(22).text_center().text_size(12.5).child(String(r.count)))
       .child(this.button(t, `plus-${r.role}`, "+", "plain", setCount(r.role, 1), true));
-    const total = rows.reduce((n, r) => n + r.count, 0) + 1;
+    const total = this.currentPlan().members.length + 1;
     return v_flex().id("new").flex_1().min_h(0).overflow_y_scrollbar().px(18).pt(14).pb(16).gap(12)
       .child(h_flex().items_center().child(div().flex_1().text_size(16).font_semibold().child("New swarm"))
         .when(Boolean(this.meta()), (el) => el.child(div().id("new-cancel").text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.mainView = "board"; cx.notify(); }).child("Cancel"))))
@@ -676,14 +823,9 @@ export default class Swarm extends View {
       .child(this.field(t, "Task", Textarea.new(this.form.task).w_full().min_h(90).p(9).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground)))
       .child(this.field(t, "Folder", this.textInput(t, this.form.folder), div().text_size(10.5).text_color(t.dim).child("last focused terminal")))
       .child(this.field(t, "Template", this.config.loaded
-        ? h_flex().flex_wrap().gap(6).children(templates.map((tp) => this.chip(t, `tp-${tp.name}`, tp.name, this.form.template === tp.name, (_e, cx) => { this.form.template = tp.name; this.form.roster = null; cx.notify(); }, tp.description)))
+        ? h_flex().flex_wrap().gap(6).children(templates.map((tp) => this.chip(t, `tp-${tp.name}`, tp.name, this.form.template === tp.name, (_e, cx) => { this.form.template = tp.name; this.form.roster = null; this.form.plan = null; this.pe.pos = {}; this.pe.selected = null; cx.notify(); }, tp.description)))
         : div().text_size(12).text_color(t.dim).child(this.config.error ?? "loading…")))
-      .child(this.field(t, "Roster", v_flex().rounded(8).border_1().border_color(t.border).bg(t.background)
-        .child(h_flex().px(10).h(30).gap(8).items_center().border_b(1).border_color(t.border)
-          .child(this.dot(t, "coordinator")).child(div().w(90).text_size(12.5).font_medium().child("coordinator")).child(div().flex_1()).child(div().text_size(11).text_color(t.dim).child("always 1")))
-        .children(rows.map(rosterRow))
-        .when(rows.length === 0, (el) => el.child(div().px(10).py(8).text_size(11.5).text_color(t.dim).child("No members in this roster: the coordinator works alone and may add members itself."))),
-        div().id("roles-link").text_size(10.5).text_color(t.accent).cursor_pointer().on_click((_e, cx) => { this.side = "config"; this.tab = "config"; cx.notify(); }).child("Edit roles in Config")))
+      .child(this.field(t, "Swarm", this.planEditor(t), div().id("roles-link").text_size(10.5).text_color(t.accent).cursor_pointer().on_click((_e, cx) => { this.side = "config"; this.tab = "config"; cx.notify(); }).child("Edit roles in Config")))
       .child(this.field(t, "Harness for this swarm", h_flex().flex_wrap().gap(6)
         .child(this.chip(t, "ha-role", "per role", this.form.harnessAll === null, (_e, cx) => { this.form.harnessAll = null; cx.notify(); }, "each role's own harness, or the template default"))
         .children(this.config.harnesses.filter((h) => h.virtual).map((h) => this.chip(t, `ha-${h.name}`, `all on ${h.name}`, this.form.harnessAll === h.name, (_e, cx) => { this.form.harnessAll = h.name; cx.notify(); }, `${h.base} → ${h.host} · this run only; roles and templates stay as they are`)))

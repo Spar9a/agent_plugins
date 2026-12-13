@@ -191,3 +191,49 @@ test("graphLayout hangs members under their reports_to parent, indented per dept
   assert.equal(e.height, pos.w1.y + NODE_H / 2 - (28 + NODE_H));
   assert.equal(graphLayout([]).edges.length, 0);
 });
+
+import { nextName, withNode, withoutNode, setReports, toggleEdge, setMember, planFromRosterLite, planToGraph, edgeStyle, connector } from "../mods/swarm/logic.js";
+
+test("plan edits: add, rename, connect, remove", () => {
+  let p = { members: [], edges: [] };
+  p = withNode(p, "worker"); p = withNode(p, "worker"); p = withNode(p, "verifier");
+  assert.deepEqual(p.members.map((m) => m.name), ["worker-1", "worker-2", "verifier-1"]);
+  assert.deepEqual(p.edges, [{ from: "worker-1", to: "coordinator", kind: "reports" }, { from: "worker-2", to: "coordinator", kind: "reports" }, { from: "verifier-1", to: "coordinator", kind: "reports" }]);
+  assert.equal(nextName(p, "worker"), "worker-3");
+  p = toggleEdge(p, "worker-1", "verifier-1", "verifies");
+  assert.ok(p.edges.some((e) => e.from === "worker-1" && e.to === "verifier-1" && e.kind === "verifies"));
+  p = toggleEdge(p, "worker-1", "verifier-1", "verifies");
+  assert.ok(!p.edges.some((e) => e.kind === "verifies"));
+  p = toggleEdge(p, "worker-1", "verifier-1", "verifies");
+  p = setReports(p, "verifier-1", "worker-1");
+  assert.deepEqual(p.edges.filter((e) => e.from === "verifier-1"), [{ from: "verifier-1", to: "worker-1", kind: "reports" }]);
+  p = setMember(p, "worker-1", { name: "parser", harness: "claude-qwen", goal: "the parser" });
+  assert.equal(p.members[0].name, "parser"); assert.equal(p.members[0].harness, "claude-qwen");
+  assert.ok(p.edges.some((e) => e.from === "parser" && e.to === "verifier-1")); assert.ok(p.edges.some((e) => e.from === "verifier-1" && e.to === "parser" && e.kind === "reports"));
+  p = withoutNode(p, "parser");
+  assert.deepEqual(p.members.map((m) => m.name), ["worker-2", "verifier-1"]);
+  assert.deepEqual(p.edges.filter((e) => e.from === "verifier-1"), [{ from: "verifier-1", to: "coordinator", kind: "reports" }], "a reports edge to a removed node falls back to the coordinator");
+  assert.ok(!p.edges.some((e) => e.from === "parser" || e.to === "parser"));
+  assert.equal(setMember(p, "worker-2", { name: "verifier-1" }).members[0].name, "worker-2", "a rename onto a taken name is ignored");
+});
+
+test("planFromRosterLite matches the CLI's wiring; planToGraph gives layout nodes and typed edges", () => {
+  const p = planFromRosterLite([{ role: "worker", count: 2 }, { role: "verifier", count: 1 }, { role: "integrator", count: 1 }]);
+  assert.equal(p.members.length, 4);
+  assert.deepEqual(p.edges.filter((e) => e.from === "worker-1").map((e) => e.kind + ":" + e.to).sort(), ["merges:integrator-1", "reports:coordinator", "verifies:verifier-1"]);
+  const g = planToGraph(p, [{ name: "worker-1", live: true, status: "working" }]);
+  assert.deepEqual(g.nodes.map((n) => [n.name, n.reports_to, n.planned, n.status ?? null]), [["coordinator", null, false, null], ["worker-1", "coordinator", false, "working"], ["worker-2", "coordinator", true, null], ["verifier-1", "coordinator", true, null], ["integrator-1", "coordinator", true, null]]);
+  assert.deepEqual(g.links.filter((e) => e.from === "worker-2").map((e) => e.kind), ["verifies", "merges"]);
+  assert.deepEqual(edgeStyle("reports"), { color: "accent", label: "reports to" });
+  assert.deepEqual(edgeStyle("verifies"), { color: "done", label: "verifies" });
+  assert.deepEqual(edgeStyle("merges"), { color: "working", label: "merges" });
+});
+
+test("connector: an L from the source's right edge to the target's left edge", () => {
+  const c = connector({ x: 0, y: 0 }, { x: 300, y: 200 }, 236, 92);
+  assert.deepEqual(c, { left: 236, top: 46, width: 300 - 16 - 236, height: 200 + 46 - 46, down: true, side: "right", stubLeft: 284, stubTop: 246, stubWidth: 16 });
+  const up = connector({ x: 300, y: 200 }, { x: 0, y: 0 }, 236, 92);
+  assert.equal(up.down, false); assert.equal(up.top, 46); assert.equal(up.height, 200); assert.equal(up.side, "left");
+  const same = connector({ x: 40, y: 0 }, { x: 60, y: 300 }, 236, 92);
+  assert.deepEqual(same, { left: 276, top: 46, width: 60 + 236 + 26 - 276, height: 300, down: true, side: "right", stubLeft: 296, stubTop: 346, stubWidth: 26 });
+});

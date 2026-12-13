@@ -218,3 +218,87 @@ export function elbow(from, to, w = NODE_W, h = NODE_H) {
   const width = Math.max(8, to.x - x);
   return { left, top, width, height: Math.max(8, yMid - top), flipped: yMid < top };
 }
+
+// ---------------------------------------------------------------- plan editing (the New swarm canvas)
+
+const SUPPORT = new Set(["verifier", "integrator", "monitor"]);
+
+/** The CLI's planFromRoster: <role>-n names, everyone reports to the coordinator, workers verified/merged by every verifier/integrator. */
+export function planFromRosterLite(roster) {
+  const members = [];
+  for (const r of roster ?? []) for (let i = 1; i <= (r.count ?? 1); i++) members.push({ name: `${r.role}-${i}`, role: r.role, harness: "", model: "", goal: "" });
+  const edges = [];
+  const vs = members.filter((m) => m.role === "verifier").map((m) => m.name);
+  const is = members.filter((m) => m.role === "integrator").map((m) => m.name);
+  for (const m of members) {
+    edges.push({ from: m.name, to: "coordinator", kind: "reports" });
+    if (SUPPORT.has(m.role)) continue;
+    for (const v of vs) edges.push({ from: m.name, to: v, kind: "verifies" });
+    for (const i of is) edges.push({ from: m.name, to: i, kind: "merges" });
+  }
+  return { members, edges };
+}
+
+export function nextName(plan, role) {
+  const taken = new Set((plan?.members ?? []).map((m) => m.name));
+  for (let i = 1; ; i++) if (!taken.has(`${role}-${i}`)) return `${role}-${i}`;
+}
+
+export function withNode(plan, role, opts = {}) {
+  const name = opts.name ?? nextName(plan, role);
+  return { members: [...plan.members, { name, role, harness: opts.harness ?? "", model: opts.model ?? "", goal: opts.goal ?? "" }], edges: [...plan.edges, { from: name, to: opts.reports_to ?? "coordinator", kind: "reports" }] };
+}
+
+export function withoutNode(plan, name) {
+  const members = plan.members.filter((m) => m.name !== name);
+  const edges = plan.edges.filter((e) => e.from !== name).map((e) => (e.to === name ? (e.kind === "reports" ? { ...e, to: "coordinator" } : null) : e)).filter(Boolean);
+  return { members, edges };
+}
+
+export function setReports(plan, name, to) {
+  return { ...plan, edges: [...plan.edges.filter((e) => !(e.from === name && e.kind === "reports")), { from: name, to, kind: "reports" }] };
+}
+
+export function toggleEdge(plan, from, to, kind) {
+  const has = plan.edges.some((e) => e.from === from && e.to === to && e.kind === kind);
+  return { ...plan, edges: has ? plan.edges.filter((e) => !(e.from === from && e.to === to && e.kind === kind)) : [...plan.edges, { from, to, kind }] };
+}
+
+/** Patches a member; a rename rewrites its edges (ignored when the new name is taken or empty). */
+export function setMember(plan, name, patch) {
+  const next = patch.name !== undefined ? String(patch.name).trim() : name;
+  const rename = next !== name && next && !plan.members.some((m) => m.name === next) && next !== "coordinator";
+  const finalName = rename ? next : name;
+  const members = plan.members.map((m) => (m.name === name ? { ...m, ...patch, name: finalName } : m));
+  const edges = rename ? plan.edges.map((e) => ({ ...e, from: e.from === name ? next : e.from, to: e.to === name ? next : e.to })) : plan.edges;
+  return { members, edges };
+}
+
+/** Graph nodes (coordinator first, then plan members merged with live info, then live members outside the plan) and the typed links. */
+export function planToGraph(plan, liveNodes = []) {
+  const live = new Map((liveNodes ?? []).map((n) => [n.name, n]));
+  const reportsOf = (name) => plan.edges.find((e) => e.from === name && e.kind === "reports")?.to ?? "coordinator";
+  const nodes = [{ name: "coordinator", role: "coordinator", reports_to: null, planned: false, ...(live.get("coordinator") ?? {}), name: "coordinator", reports_to: null, planned: false }];
+  for (const m of plan.members) nodes.push({ ...m, ...(live.get(m.name) ?? {}), name: m.name, role: m.role, reports_to: reportsOf(m.name), planned: !live.has(m.name) });
+  for (const n of liveNodes ?? []) if (!nodes.some((x) => x.name === n.name)) nodes.push({ ...n, reports_to: n.reports_to ?? "coordinator", planned: false });
+  return { nodes, links: plan.edges.filter((e) => e.kind !== "reports") };
+}
+
+const EDGE_STYLE = { reports: { color: "accent", label: "reports to" }, verifies: { color: "done", label: "verifies" }, merges: { color: "working", label: "merges" } };
+export const edgeStyle = (kind) => EDGE_STYLE[kind] ?? { color: "dim", label: kind };
+
+/** An L from the source's near edge (middle) to the target's near edge, plus a short stub into the target. */
+export function connector(a, b, w = NODE_W, h = NODE_H) {
+  const ca = a.y + h / 2, cb = b.y + h / 2;
+  const down = cb >= ca;
+  // Cards in the same column: loop out on the right and come back into the target's right edge.
+  if (Math.abs(b.x - a.x) < w) {
+    const x1 = a.x + w;
+    const x2 = Math.max(a.x, b.x) + w + 26;
+    return { left: x1, top: Math.min(ca, cb), width: x2 - x1, height: Math.max(1, Math.abs(cb - ca)), down, side: "right", stubLeft: b.x + w, stubTop: cb, stubWidth: x2 - (b.x + w) };
+  }
+  const right = b.x >= a.x;
+  const x1 = right ? a.x + w : a.x;
+  const x2 = right ? b.x - 16 : b.x + w + 16;
+  return { left: Math.min(x1, x2), top: Math.min(ca, cb), width: Math.max(8, Math.abs(x2 - x1)), height: Math.max(1, Math.abs(cb - ca)), down, side: right ? "right" : "left", stubLeft: right ? x2 : x2 - 16, stubTop: cb, stubWidth: 16 };
+}
