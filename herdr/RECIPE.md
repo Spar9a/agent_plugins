@@ -10,6 +10,9 @@ skill that turns `/swarm <task>` into a swarm.
 
 ## What you see
 
+The 2026-12-13 console pass follows the mockup's Herdr-app pages (running swarm, config, new swarm);
+the TUI pages were left out. Where the mockup shows dollars, the panel shows "—".
+
 - A pane (opened by `swarm open` beside the coordinator's terminal) or a tab of its own (the
   palette entry **Swarm** runs `tab.new {name: "Swarm", mod: "swarm"}`; `swarm open --tab` selects
   an existing tab named "Swarm" with no terminals in the shown space, else makes one), `surface`
@@ -17,12 +20,14 @@ skill that turns `/swarm <task>` into a swarm.
   the left, and on the right (360px) "Members" over "Config", each with an 11px dim heading and
   1px `border` lines between; the header then shows no Board / Members / Config tabs. Narrower,
   the three tabs.
-- **Header** (10px side padding, 1px `border` under it): an 8px dot (`working`, pulsing opacity
-  0.35→1 over 1200ms while any member is Active; `done` when the swarm is done; else `dim`), the
-  swarm title (13px semibold, tooltip: its id), and when several swarms exist `‹ 1/2 ›` (13px dim
-  arrows, 10.5px counter). Second row: segmented **Board** / **Members** (11.5px, 22px high,
-  6px radius, `raised` on the active one) and, right-aligned in 10.5px dim, "2 active · 1 needs
-  you · 3 waiting" (or "no members", or "done" in `done`).
+- **Header** (12px side padding, 1px `border` under it): the title (14px semibold) with a chevron
+  that opens a popup listing every swarm (status dot, title, "running · 3 members"; pick to switch),
+  a status pill (`running` in `working` with a pulsing dot while anyone works, `paused` / `stopped`
+  / `failed` in `blocked`, `done` in `done`; "· 18m" since start, or since it finished), "N members
+  · —", then at the right `‹ i/n ›`, **Pause** / **Resume** (small plain button), **Stop swarm**
+  (danger; a second click confirms) and, in a wide pane, **+ New**. Under it the objective (12px
+  muted, one line). Narrow panes add a strip: **Board** / **Members N** / **Config** / **Swarms**
+  and a "+ New" link.
 - **Board tab**
   - A chip row (10px padding, wraps): one chip per live member `@name` (20px high, 10px radius,
     10.5px, `raised`; selected: `accent` at 15% with `accent` text) and a **Follow** chip at the right.
@@ -41,17 +46,36 @@ skill that turns `/swarm <task>` into a swarm.
     @all for everyone)" (30px, 8px radius, `background`, `input` border) and a **Post** button
     (`solid` once there is text, else `raised`/`dim`); a spinner replaces it while posting.
 - **Header tabs** are **Board** / **Members** / **Config**.
-- **Config tab**: an input "Describe the task for a new swarm…" with a **Start swarm** button
-  (`solid` once there is text; a spinner while it runs), one dim line of explanation, a "Roles"
-  heading, then one 30px row per role: the name (12.5px medium), a harness pill (`accent` when
-  installed, `working` with "not installed", `blocked` with "unknown harness"), the model (10.5px
-  dim), and `default` or `custom` at the right. "+ Add role" under them. A footer line names the
-  files. Clicking a role opens the role dialog (600×640, `popover` background): "Role: <name>" with
-  "built-in default" or "custom", Harness as chips (one per harness; uninstalled ones say so;
-  tooltip: the launch command), Model and Args inputs side by side, Description, a 12-row Prompt
-  textarea, then Reset to default (built-in with an override) or Delete role (custom; two clicks)
-  on the left and Cancel / Save on the right. Esc closes. A new role adds a Name input on top.
-- **Members tab**: groups in order Active (`working` heading), Needs you (`blocked`), Standing by,
+- **Config**: "Roles" with "+ Add role"; one 32px row per role (chevron, name, harness pill
+  (`accent` installed, `working` not installed, `blocked` unknown), model tag, "×count · default|custom")
+  that expands in place into the editor: Name (new roles), Members (count), Reports to (chips:
+  coordinator and the other roles), Harness chips, Model and Args, Description, Role prompt
+  textarea with the variable list, "auto-approve edits" / "auto-approve shell" checkboxes, Reset
+  to default or Delete role, Cancel, Save. One expanded at a time. Then "Templates": one row per
+  template (name, roster as "worker ×2 · verifier ×1", default|custom) that expands to − n +
+  per role, "add role:" chips for roles not in it, and Delete for custom ones; "+ New template".
+- **Approval cards** at the end of the board, one per member whose status is `blocked` or `error`
+  (not stored on the board): amber border, dot, `@name`, a NEEDS APPROVAL (or ERROR) pill, the
+  member's current task line or "waiting for your answer in its terminal", then **Approve**
+  (accent) / **Deny** / "Open pane". The chip reads "Following" while Follow is on.
+- **Right column** (wide) tabs **Members N** / **Config** / **Swarms** with **+ Add member** at the
+  right (a dialog: name, model override, role chips, harness override chips, brief textarea, Add).
+- **Member cards** (two lines, 8px radius, `raised` when selected): dot, `@name`, role pill unless
+  worker, harness and model tags, status word at the right (`working` green with a spinner,
+  `blocked`/`error` in `blocked`, `idle` dim, `finished` dim); second line the current task
+  (hc `status.msg`) · "—". Clicking selects it and shows **Open pane** / **Message** / **Restart**
+  / **Remove** (second click confirms). Groups Active / Needs you / Standing by, and a folded
+  Retired.
+- **Swarms**: "Active N" with **+ New** at the right; one card per live or paused swarm (dot, title,
+  "running · 18m", "folder · N members · k blocked"; selected: **Open board** / **Pause** or
+  **Resume** / **Stop**); "Finished N" with **Clear finished** (✓ `done`, ■ `blocked` for stopped
+  and failed); a footer "Board history in ~/.herdr/swarms/".
+- **New swarm** (the main area, also when no swarm exists): "New swarm" with a Cancel link when a
+  swarm is shown, one line of explanation, Task textarea, Folder input (prefilled with the last
+  focused terminal's folder), Template chips, a Roster box (coordinator "always 1", then one row per
+  role with harness and model tags and − n + buttons; an empty roster says the coordinator works
+  alone), "Edit roles in Config", an "open in its own tab" checkbox, "N members" and **Start swarm**.
+- **Members tab** (narrow): groups in order Active (`working` heading), Needs you (`blocked`), Standing by,
   Retired (folded by default, chevron), each heading 11px medium with the count. Rows (30px,
   8px radius): the dot, `@name` (12.5px medium; `dim` when retired), a role pill unless the role
   is `worker` (coordinator in `accent`, others `muted`), the model in 10.5px dim, then at the
@@ -60,9 +84,11 @@ skill that turns `/swarm <task>` into a swarm.
   needs you). The harness name (10.5px muted) follows the role pill.
 - **Empty state**: the mod's icon, "No swarm yet", "In a Claude Code session inside Herdr, type
   /swarm <task>." centered.
-- **Right-click menu** on a member (a popup of the same mod, 200×124): `@name · role · address`
-  in dim, then **Open terminal** (live members), **Message**, and **Retire…** in `blocked`, which
-  turns into **Confirm: end its terminal** on the first click.
+- **Sidebar row** (`props.view: "sidebar"`, a 36px block above the sidebar footer in the personal
+  layout): the Swarm icon, "Swarm", "N active" or "no swarm", and a `blocked` pill "k blocked" or
+  "n working" in `working`; click opens the Swarm tab.
+- **Toast** when a member turns blocked: "@name needs approval", the swarm title and task; clicking
+  it focuses or peeks the member's terminal.
 
 ## How it behaves
 
@@ -93,8 +119,16 @@ skill that turns `/swarm <task>` into a swarm.
   `notify`, `openOverlay`/`closeOverlay` (the member popup), `shared`/`setShared`
   (`swarm.compose`); `fs/promises` `readdir` for the swarm folders; `gpui-base` `Input`,
   `InputState`, `ScrollHandle`.
-- `bin/swarm.cjs`: the CLI (`new`, `add`, `post`, `redeliver`, `board`, `members`, `retire`,
-  `done`, `ls`, `open`, `protocol`). Board: `~/.herdr/swarms/<id>/board.jsonl`, one JSON post per
+- `bin/swarm.cjs`: the CLI (`new`, `start`, `add`, `post`, `redeliver`, `board`, `members`,
+  `retire`/`remove`, `restart`, `approve`/`deny`, `pause`/`resume`, `stop`, `done`, `archive`, `ls`,
+  `open`, `config`, `templates`, `harnesses`, `layout`, `protocol`). `swarm.json` also holds
+  `objective`, `template`, `roster`, `members` (role, harness, model, args, brief, cwd, reports_to,
+  address) and `archived`; statuses `live | paused | stopped | done | failed`. Templates:
+  `~/.herdr/swarm/templates/<name>.json` `{description, roster:[{role,count}]}`. Role frontmatter
+  also carries `count`, `reports_to`, `auto_approve_edits`, `auto_approve_shell`; prompts take
+  `{name} {objective} {coordinator} {swarm} {title}`. Approve/Deny press the harness's keys
+  (`approveKeys`/`denyKeys`); `pause` holds deliveries (posts get all recipients in `undelivered`)
+  and interrupts working non-coordinator members; `resume` redelivers. Board: `~/.herdr/swarms/<id>/board.jsonl`, one JSON post per
   line `{seq, at, from, to, kind, text, delivered, undelivered}` plus delivery records
   `{kind: "delivery", for: seq, delivered, undelivered}` appended after each send (the file is
   never rewritten; both parsers fold records into their post). A post is appended under a
@@ -143,6 +177,14 @@ skill that turns `/swarm <task>` into a swarm.
   A Retire confirmed in the popup is handed to the pane copy through the shared key
   `swarm.retire`, because closing the popup cancels the popup copy's own tasks.
 - Follow uses `scroll_to_item(n - 1)` (zero-based last post); it was not clicked through in the app.
+- The approval card was not seen with a real blocked member on the build machine (its Claude
+  permissions allowed every command tried); its data comes from `approvalCards` (unit-tested) and
+  the hc status word.
+- `this.input` (the compose state) shadowed a helper named `input`; helpers are `textInput`.
+- The coordinator's tab opens in the space the window shows, whatever `--cwd` says
+  (`terminal.keep` has no space argument).
+- The sidebar row reads the swarm list from shared state `swarm.list`, published by a pane or tab
+  copy; before one has run it says "no swarm".
 - hc's template `command` parser strips double quotes: a TOML array for Codex must sit inside
   single quotes (`-c 'sandbox_workspace_write.writable_roots=["…"]'`).
 - `terminal.keep` answers `{pending: true}` before the tab exists; `swarm start` polls `herdr-app

@@ -14,8 +14,16 @@ a live, append-only board you can watch and post to.
 - **Live board.** Every assignment, question, diff summary and test result is a post. `@name`
   wakes that member, `@all` wakes everyone. Idle members sleep at their prompt at no cost until
   mentioned. `DONE`, `BLOCKED` and `QUESTION` posts reach the coordinator without a mention.
-- **Members view.** Active · Needs you · Standing by · Retired, with role, model and status.
-  Click a member to open its terminal, right-click to message or retire it.
+- **A console, not just a board.** The header shows the swarm's state (running · 18m), its
+  members and objective, with **Pause** / **Resume** and **Stop swarm**. Member cards show harness,
+  model, status and what each one is doing now, with **Open pane** / **Message** / **Restart** /
+  **Remove**. A member waiting on a permission prompt gets a **Needs approval** card on the board
+  with **Approve** / **Deny** / **Open pane**, and a toast. **+ Add member** starts one more.
+- **Swarms, templates, new swarm.** A Swarms list (active with Pause/Stop, finished with Clear),
+  templates that say which roles and how many (`feature-team`, `pair`, `solo`, yours), and a
+  New swarm form: task, folder, template, a roster with − n + counters, Start swarm.
+- **A Swarm row in the sidebar** (your personal layout) with the active count and who is blocked;
+  click it to open the Swarm tab.
 - **Post as `@you`** from the panel; the person is a member too.
 - **Works with the window closed.** Routing lives in the `swarm` CLI on herdr-core, not in the
   window. The panel only watches.
@@ -88,7 +96,13 @@ args for workers and coordinators (`harnesses.json` next to `roles/` overrides a
 
 ### The CLI
 
-Agents and people use the same commands (`swarm help`):
+Agents and people use the same commands (`swarm help`). Lifecycle: `swarm pause` holds posts
+(and interrupts working members), `swarm resume` delivers them, `swarm stop` ends everyone,
+`swarm restart <name>` relaunches a member with its brief, `swarm approve|deny <name>` answers a
+blocked member's prompt with that harness's keys, `swarm remove <name>`, `swarm archive --finished`.
+Roles carry `count`, `reports_to`, `auto_approve_edits`, `auto_approve_shell`, and prompts may use
+`{name} {objective} {coordinator} {swarm} {title}`. `swarm templates` manages rosters;
+`swarm start "<task>" --template feature-team` tells the coordinator exactly whom to add.
 
 ```sh
 swarm new "Date utils tests"                       # this terminal becomes @coordinator
@@ -204,6 +218,8 @@ Codex's, whose Codex parser is a reduced version of t3code's.
   must pass `--as <name>`, and `@you` is a plain shell or `--as you` (what the panel uses).
 - A post to a blocked member is not forced; it is recorded as undelivered and `swarm redeliver`
   retries once the member is free.
+- Approve / Deny press keys in the member's terminal (Claude: Enter / Esc; Codex, pi, cursor-agent:
+  y / n); read the card before approving. Spend and budget show as "—" until the usage data is wired in.
 - Local machine only; remote `hc` machines are not handled yet.
 - The board is append-only: posts and their delivery outcomes are separate lines, and a lock
   directory gives each post its own `seq`, so nothing is lost when members post at once.
