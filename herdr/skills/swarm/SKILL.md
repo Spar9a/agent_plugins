@@ -68,3 +68,5 @@ Retire only members you started, only once their work is integrated: `swarm reti
 every worker was told.
 
 Roles may run on a virtual harness (Claude Code or Codex on another endpoint and model, see `herdr-harness list`): `swarm add` resolves it from the role, the template's default or the run's `--harness-all`; you never pass endpoint flags yourself.
+
+In a git folder each member has its own worktree and branch (`swarm/<id>/<name>`), and the swarm has an integration branch checked out in `~/.herdr/swarms/<id>/wt/_integration`. `swarm branches` shows their state, `swarm merge <name>` merges one into the integration branch (a conflict is reported, never resolved for you; `--keep` leaves it in the integration worktree to fix), and `swarm finish` pushes the integration branch and opens the pull request into the base branch. The swarm is not finished until that PR exists: after every `hc wait`, read the board, merge what is DONE, verify on the integration branch, assign what is left, wait again.

@@ -688,7 +688,7 @@ test("add --harness <virtual> launches through herdr-harness exec and labels the
   const id = newSwarm();
   const r = swarm(["add", "w1", "--harness", "claude-qwen", "--model", "kimi-k2", "--", "Do x"]);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(command(), 'herdr-harness exec claude-qwen -- --model kimi-k2 --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"');
+  assert.equal(command(), 'herdr-harness exec claude-qwen -- --model kimi-k2 --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*) Bash(swarm branches:*) Bash(swarm merge:*)"');
   assert.ok(lastRun().argv.includes("swarm.harness=claude-qwen"));
   assert.equal(readJson(id).members.w1.harness, "claude-qwen");
 });

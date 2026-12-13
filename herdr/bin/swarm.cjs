@@ -131,8 +131,8 @@ const BUILTIN_HARNESSES = {
     command: "claude",
     modelFlag: "--model M",
     autoEditsArgs: "--permission-mode acceptEdits", autoShellArgs: '--allowedTools "Bash(*)"', approveKeys: ["enter"], denyKeys: ["esc"],
-    workerArgs: '--allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"',
-    coordinatorArgs: '--allowedTools "Bash(swarm new:*) Bash(swarm add:*) Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm retire:*) Bash(swarm done:*) Bash(swarm open:*) Bash(swarm redeliver:*) Bash(swarm protocol:*) Bash(hc wait:*) Bash(hc read:*) Bash(hc get:*) Bash(hc ls:*)"',
+    workerArgs: '--allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*) Bash(swarm branches:*) Bash(swarm merge:*)"',
+    coordinatorArgs: '--allowedTools "Bash(swarm new:*) Bash(swarm add:*) Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm retire:*) Bash(swarm done:*) Bash(swarm open:*) Bash(swarm redeliver:*) Bash(swarm protocol:*) Bash(swarm branches:*) Bash(swarm merge:*) Bash(swarm finish:*) Bash(swarm open-all:*) Bash(hc wait:*) Bash(hc read:*) Bash(hc get:*) Bash(hc ls:*)"',
   },
   codex: {
     command: "codex --no-daemon",
@@ -226,7 +226,7 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 
 const ROLES = new Set(["worker", "verifier", "monitor"]);
-const WORKER_TOOLS = "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)";
+const WORKER_TOOLS = "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*) Bash(swarm branches:*) Bash(swarm merge:*)";
 const swarmHome = () => process.env.SWARM_HOME || path.join(os.homedir(), ".herdr", "swarms");
 const myTerminal = () => process.env.HC_TERMINAL_ID || null;
 
