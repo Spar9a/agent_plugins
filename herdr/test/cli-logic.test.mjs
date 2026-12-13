@@ -78,3 +78,9 @@ test("protocols are harness-neutral and know about swarm start", () => {
   const w = protocolText("worker", { name: "p", title: "T", id: "x" });
   assert.ok(!/claude/i.test(w), "worker mentions Claude");
 });
+
+test("coordinator protocol explains rosters", () => {
+  const { protocolText } = require("../bin/swarm.cjs");
+  const c = protocolText("coordinator", { title: "T", id: "x" });
+  assert.ok(/Roster/.test(c) && /exactly those members/i.test(c), "coordinator must follow a given roster");
+});

@@ -179,6 +179,15 @@ const BUILTIN_ROLES = {
   },
 };
 
+const BUILTIN_TEMPLATES = {
+  "feature-team": { description: "Two workers, a verifier and a monitor.", roster: [{ role: "worker", count: 2 }, { role: "verifier", count: 1 }, { role: "monitor", count: 1 }] },
+  pair: { description: "One worker and a verifier.", roster: [{ role: "worker", count: 1 }, { role: "verifier", count: 1 }] },
+  solo: { description: "The coordinator works alone and adds members as it sees fit.", roster: [] },
+};
+const ROLE_DEFAULTS = { count: 1, reports_to: "coordinator", auto_approve_edits: false, auto_approve_shell: false };
+const asBool = (v, d = false) => (v == null || v === "" ? d : v === true || String(v).toLowerCase() === "true");
+const asCount = (v, d = 1) => (v == null || v === "" ? d : Number(v));
+
 /** Built-ins with user overrides merged field by field; unknown harnesses are added whole. */
 function mergeHarnesses(builtins, overrides) {
   const out = {};
@@ -403,21 +412,60 @@ function harnessInstalled(name, h) {
 /** Built-in roles, each overridden by its file if present, then custom roles (files only). */
 function loadRoles() {
   const roles = {};
-  for (const [name, r] of Object.entries(BUILTIN_ROLES)) roles[name] = { name, ...r, source: "default", file: roleFile(name) };
+  for (const [name, r] of Object.entries(BUILTIN_ROLES)) roles[name] = { name, ...ROLE_DEFAULTS, ...r, reports_to: name === "coordinator" ? null : "coordinator", source: "default", file: roleFile(name) };
   if (fs.existsSync(rolesDir())) {
     for (const f of fs.readdirSync(rolesDir()).filter((f) => f.endsWith(".md")).sort()) {
       const name = f.slice(0, -3);
       if (!validRole(name)) continue;
       const { meta, prompt } = parseRoleFile(fs.readFileSync(roleFile(name), "utf8"));
       const base = BUILTIN_ROLES[name] ?? { harness: "claude", model: "", args: "", description: "", prompt: "" };
-      roles[name] = { name, harness: meta.harness || base.harness, model: meta.model ?? base.model, args: meta.args ?? base.args, description: meta.description ?? base.description, prompt: prompt.trim() ? prompt.replace(/\n$/, "") : base.prompt, source: "custom", file: roleFile(name) };
+      roles[name] = { name, harness: meta.harness || base.harness, model: meta.model ?? base.model, args: meta.args ?? base.args, description: meta.description ?? base.description, prompt: prompt.trim() ? prompt.replace(/\n$/, "") : base.prompt,
+        count: asCount(meta.count, 1), reports_to: name === "coordinator" ? null : (meta.reports_to || "coordinator"), auto_approve_edits: asBool(meta.auto_approve_edits), auto_approve_shell: asBool(meta.auto_approve_shell), source: "custom", file: roleFile(name) };
     }
   }
   return roles;
 }
 
 function roleRow(r) {
-  return { name: r.name, harness: r.harness, model: r.model, args: r.args, description: r.description, source: r.source, prompt: r.prompt };
+  return { name: r.name, harness: r.harness, model: r.model, args: r.args, description: r.description, source: r.source, prompt: r.prompt, count: r.count ?? 1, reports_to: r.reports_to ?? null, auto_approve_edits: Boolean(r.auto_approve_edits), auto_approve_shell: Boolean(r.auto_approve_shell) };
+}
+
+/** {name} {objective} {coordinator} {swarm} {title} in a role prompt. */
+function fillPrompt(prompt, vars) {
+  return (prompt ?? "").replace(/\{(name|objective|coordinator|swarm|title)\}/g, (_, k) => vars[k] ?? "");
+}
+
+function loadTemplates() {
+  const out = {};
+  for (const [name, t] of Object.entries(BUILTIN_TEMPLATES)) out[name] = { name, ...t, source: "default" };
+  const d = path.join(configHome(), "templates");
+  if (fs.existsSync(d)) for (const f of fs.readdirSync(d).filter((f) => f.endsWith(".json")).sort()) {
+    const name = f.slice(0, -5);
+    if (!validRole(name)) continue;
+    try { const t = JSON.parse(fs.readFileSync(path.join(d, f), "utf8")); out[name] = { name, description: t.description ?? "", roster: Array.isArray(t.roster) ? t.roster : [], source: "custom" }; } catch { /* unreadable template */ }
+  }
+  return out;
+}
+
+/** Validates a roster against the roles; returns the normalized list. */
+function checkRoster(roster, roles) {
+  const out = [];
+  for (const r of roster ?? []) {
+    const role = String(r.role ?? "");
+    const count = Number(r.count ?? 1);
+    if (!roles[role]) throw new Usage(`roster names an unknown role "${role}" (have: ${Object.keys(roles).join(", ")})`);
+    if (role === "coordinator") throw new Usage("the coordinator is never in a roster: there is always exactly one");
+    if (!Number.isInteger(count) || count < 1 || count > 20) throw new Usage(`roster count for ${role} must be 1..20`);
+    out.push({ role, count });
+  }
+  return out;
+}
+
+const parseRosterArg = (text) => String(text).split(",").map((s) => s.trim()).filter(Boolean).map((kv) => { const [role, n] = kv.split("="); return { role: role.trim(), count: Number(n ?? 1) }; });
+
+/** Member names for a roster: <role>-1, <role>-2 … */
+function rosterNames(roster) {
+  return roster.flatMap((r) => Array.from({ length: r.count }, (_, i) => ({ name: `${r.role}-${i + 1}`, role: r.role })));
 }
 
 /** Writes a per-launch herdr-core template and starts the member through it. */
@@ -429,7 +477,10 @@ function launchMember({ id, title, name, role, kind, harnessName, model, args, c
   if (!harnessInstalled(harnessName, h)) process.stderr.write(`swarm: "${harnessBinary(h) || harnessName}" is not found on this PATH; starting anyway (herdr-core resolves it in its own environment)\n`);
   const roles = loadRoles();
   const def = roles[role];
-  const prompt = def?.prompt ?? "";
+  const meta = fs.existsSync(metaPath(id)) ? readMeta(id) : {};
+  const prompt = fillPrompt(def?.prompt ?? "", { name: `@${name}`, objective: meta.objective ?? title, coordinator: "@coordinator", swarm: id, title });
+  const auto = [def?.auto_approve_edits ? h.autoEditsArgs : "", def?.auto_approve_shell ? h.autoShellArgs : ""].filter(Boolean).join(" ");
+  args = [args, auto].filter(Boolean).join(" ");
   assertOneLine(model, "model"); assertOneLine(args, "args");
   const command = launchCommand(h, { model, args, kind, home: os.homedir() });
   assertNoBypass(command, `the ${role} launch command`);
@@ -511,7 +562,9 @@ unblocked and report to the person. The coordinator does no technical work itsel
 1. If your first message says the swarm already exists (it names a swarm id), do not run
    \`swarm new\`: you are its @coordinator already. Otherwise \`swarm new "<short title>"\` once.
    Then \`swarm open\` so the person sees the board.
-2. Plan: split the task into scopes that do not collide (by file or package). 2 to 6 workers;
+2. If the first message has a "Roster" section, start exactly those members (their names are
+   given) with real briefs before posting the plan; otherwise choose the roster yourself.
+   Plan: split the task into scopes that do not collide (by file or package). 2 to 6 workers;
    one @verifier per 2 to 4 workers. Each brief states: the goal, the files it owns, the
    files it must not touch, what "done" means, the exact command that verifies it, and the
    other members' names.
@@ -593,12 +646,20 @@ function cmdStart(pos, flags) {
   if (!h) throw new Usage(`unknown harness "${harnessName}" (known: ${Object.keys(loadHarnesses()).join(", ")})`);
   assertOneLine(model, "model"); assertOneLine(args, "args");
   assertNoBypass(launchCommand(h, { model, args, kind: "coordinator", home: os.homedir() }), "the coordinator launch command");
+  const templateName = flags.template ? String(flags.template) : null;
+  const templates = loadTemplates();
+  if (templateName && !templates[templateName]) throw new Usage(`unknown template "${templateName}" (have: ${Object.keys(templates).join(", ")})`);
+  const roster = checkRoster(flags.roster ? parseRosterArg(flags.roster) : templateName ? templates[templateName].roster : [], roles);
   const meta = createSwarm(title, cwd, null);
   const id = meta.id;
-  updateMeta(id, (m) => { m.objective = task; });
+  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; });
   systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
-  const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new. The person's task follows.\n\n## Task\n\n${task}`;
+  const names = rosterNames(roster);
+  const rosterText = names.length
+    ? `\n\n## Roster\n\nThe person chose ${templateName ? `the template "${templateName}"` : "this roster"}. Before posting the plan, start exactly these members with swarm add, each with a real brief (goal, owned files, forbidden files, done criteria, verify command, the other members' names):\n${names.map((n) => `- @${n.name}: \`swarm add ${n.name} --role ${n.role} -- "<brief>"\``).join("\n")}\nDo not start others unless the work turns out to need them.`
+    : "";
+  const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new. The person's task follows.\n\n## Task\n\n${task}${rosterText}`;
   let launched;
   try {
     launched = launchMember({ id, title, name: "coordinator", role: "coordinator", kind: "coordinator", harnessName, model, args, cwd, task: first, labels });
@@ -737,14 +798,19 @@ function cmdConfig(pos, flags) {
     let patch;
     try { patch = JSON.parse(String(flags.json ?? "")); } catch { throw new Usage("usage: swarm config set <role> --json '{\"harness\",\"model\",\"args\",\"description\",\"prompt\"}'"); }
     const base = roles[role] ?? { harness: "claude", model: "", args: "", description: "", prompt: "" };
-    const next = { harness: patch.harness ?? base.harness, model: patch.model ?? base.model, args: patch.args ?? base.args, description: patch.description ?? base.description, prompt: patch.prompt ?? base.prompt };
+    const next = { harness: patch.harness ?? base.harness, model: patch.model ?? base.model, args: patch.args ?? base.args, description: patch.description ?? base.description, prompt: patch.prompt ?? base.prompt,
+      count: patch.count ?? base.count ?? 1, reports_to: patch.reports_to ?? base.reports_to ?? "coordinator", auto_approve_edits: asBool(patch.auto_approve_edits, Boolean(base.auto_approve_edits)), auto_approve_shell: asBool(patch.auto_approve_shell, Boolean(base.auto_approve_shell)) };
     for (const k of ["harness", "model", "args", "description"]) { if (typeof next[k] !== "string") throw new Usage(`${k} must be a string`); assertOneLine(next[k], k); }
     if (typeof next.prompt !== "string") throw new Usage("prompt must be a string");
+    if (!Number.isInteger(Number(next.count)) || Number(next.count) < 1 || Number(next.count) > 20) throw new Usage("count must be a whole number from 1 to 20");
+    if (role !== "coordinator" && next.reports_to !== "coordinator" && !roles[String(next.reports_to)]) throw new Usage(`reports_to must be coordinator or an existing role (have: ${Object.keys(roles).join(", ")})`);
     assertNoBypass(next.args, `the ${role} role's args`);
     const harnesses = loadHarnesses();
     if (!harnesses[next.harness]) throw new Usage(`unknown harness "${next.harness}" (known: ${Object.keys(harnesses).join(", ")}); add it to ${path.join(configHome(), "harnesses.json")}`);
     fs.mkdirSync(rolesDir(), { recursive: true });
-    fs.writeFileSync(roleFile(role), serializeRoleFile({ harness: next.harness, model: next.model, args: next.args, description: next.description }, next.prompt));
+    const front = { harness: next.harness, model: next.model, args: next.args, description: next.description, count: String(next.count), auto_approve_edits: next.auto_approve_edits ? "true" : "", auto_approve_shell: next.auto_approve_shell ? "true" : "" };
+    if (role !== "coordinator") front.reports_to = String(next.reports_to);
+    fs.writeFileSync(roleFile(role), serializeRoleFile(front, next.prompt));
     return `${role}: ${next.harness}${next.model ? ` · ${next.model}` : ""} → ${roleFile(role)}`;
   }
   if (sub === "reset") {
@@ -759,6 +825,36 @@ function cmdConfig(pos, flags) {
     return `${role}: removed`;
   }
   throw new Usage(`unknown config command "${sub}"`);
+}
+
+function cmdTemplates(pos, flags) {
+  const [sub, name] = pos;
+  const templates = loadTemplates();
+  if (!sub || sub === "ls" || sub === "list") {
+    const list = Object.values(templates);
+    if (flags.json) return JSON.stringify(list);
+    return list.map((t) => `${t.name.padEnd(14)} ${t.source.padEnd(8)} ${t.roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}  ${t.description}`).join("\n");
+  }
+  if (!name || !validRole(name)) throw new Usage("usage: swarm templates [set <name> --json '{description, roster:[{role,count}]}' | rm <name>]");
+  const d = path.join(configHome(), "templates");
+  if (sub === "set") {
+    let patch;
+    try { patch = JSON.parse(String(flags.json ?? "")); } catch { throw new Usage("usage: swarm templates set <name> --json '{\"description\":\"…\",\"roster\":[{\"role\":\"worker\",\"count\":2}]}'"); }
+    const roster = checkRoster(patch.roster ?? templates[name]?.roster ?? [], loadRoles());
+    const description = String(patch.description ?? templates[name]?.description ?? "");
+    assertOneLine(description, "description");
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, `${name}.json`), JSON.stringify({ description, roster }, null, 2) + "\n");
+    return `${name}: ${roster.map((r) => `${r.role}×${r.count}`).join(" · ") || "(coordinator only)"}`;
+  }
+  if (sub === "rm") {
+    if (BUILTIN_TEMPLATES[name]) throw new Usage(`"${name}" is built in and cannot be removed`);
+    const f = path.join(d, `${name}.json`);
+    if (!fs.existsSync(f)) throw new Usage(`no custom template "${name}"`);
+    fs.unlinkSync(f);
+    return `${name}: removed`;
+  }
+  throw new Usage(`unknown templates command "${sub}"`);
 }
 
 function cmdHarnesses(_pos, flags) {
@@ -921,8 +1017,9 @@ function cmdProtocol(pos, flags) {
 const HELP = `swarm: a coordinator, parallel workers and a live @mention board on herdr-core terminals
 
   swarm new "<title>" [--cwd DIR]                 start a swarm; this terminal becomes @coordinator
-  swarm start "<task>" [--title T] [--cwd DIR] [--harness H] [--model M] [--args "…"]
-                                                  start a swarm and launch the coordinator role (any harness)
+  swarm start "<task>" [--template T | --roster "worker=2,verifier=1"] [--title T] [--cwd DIR] [--harness H] [--model M]
+                                                  start a swarm, launch the coordinator; the roster tells it whom to add
+  swarm templates [set <name> --json '{…}' | rm <name>]   rosters: feature-team, pair, solo, yours
   swarm add <name> [--role ROLE] [--harness H] [--model M] [--args "…"] [--cwd DIR] -- "<brief>"
                                                   start a member from its role's harness, model and prompt
   swarm config [show|set|reset|rm] <role> [--json]  the roles: harness, model, args, prompt (~/.herdr/swarm/roles)
@@ -971,7 +1068,7 @@ function parseArgv(argv) {
   return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
 }
 
-const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, harnesses: cmdHarnesses, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
+const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
 
 function main(argv = process.argv.slice(2)) {
   const [cmd, ...more] = argv;

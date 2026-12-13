@@ -549,3 +549,69 @@ test("archive hides finished swarms from ls unless --all", () => {
   const all = JSON.parse(swarm(["ls", "--all", "--json"]).stdout);
   assert.deepEqual(Object.keys(all[0]).sort(), ["archived", "created", "cwd", "finished", "id", "members", "objective", "status", "template", "title"]);
 });
+
+// ---- templates, role fields, roster
+test("role fields round-trip and shape the launch", () => {
+  const id = newSwarm();
+  const set = swarm(["config", "set", "worker", "--json", JSON.stringify({ count: 2, reports_to: "verifier", auto_approve_edits: true, auto_approve_shell: true })]);
+  assert.equal(set.status, 0, set.stderr);
+  const file = fs.readFileSync(path.join(tmp, "cfg", "roles", "worker.md"), "utf8");
+  assert.match(file, /\ncount: 2\n/); assert.match(file, /\nreports_to: verifier\n/); assert.match(file, /\nauto_approve_shell: true\n/);
+  const w = JSON.parse(swarm(["config", "--json"]).stdout).find((r) => r.name === "worker");
+  assert.deepEqual([w.count, w.reports_to, w.auto_approve_edits, w.auto_approve_shell], [2, "verifier", true, true]);
+  const r = swarm(["add", "w1", "--", "brief"]);
+  assert.equal(r.status, 0, r.stderr);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  assert.match(last.template.content, /--permission-mode acceptEdits/);
+  assert.match(last.template.content, /--allowedTools "Bash\(\*\)"/);
+  assert.equal(readJson(id).members.w1.reports_to, "verifier");
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ count: 0 })]).status, 2);
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ reports_to: "ghost" })]).status, 2);
+});
+
+test("prompt variables are substituted at launch", () => {
+  const id = newSwarm();
+  swarm(["config", "set", "worker", "--json", JSON.stringify({ prompt: "You are {name} on {objective} for {coordinator} in {swarm} ({title})." })]);
+  swarm(["add", "w1", "--", "brief"]);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  const body = last.template.content.split("\n---\n")[1];
+  assert.ok(body.startsWith(`You are @w1 on Date utils for @coordinator in ${id} (Date utils).`), body.slice(0, 120));
+});
+
+test("templates: built-ins, set, rm", () => {
+  const list = JSON.parse(swarm(["templates", "--json"]).stdout);
+  assert.deepEqual(list.map((t) => t.name), ["feature-team", "pair", "solo"]);
+  assert.deepEqual(list[0].roster, [{ role: "worker", count: 2 }, { role: "verifier", count: 1 }, { role: "monitor", count: 1 }]);
+  assert.equal(list[2].roster.length, 0);
+  assert.equal(swarm(["templates", "set", "docs-sweep", "--json", JSON.stringify({ description: "one writer", roster: [{ role: "worker", count: 1 }] })]).status, 0);
+  assert.ok(JSON.parse(swarm(["templates", "--json"]).stdout).some((t) => t.name === "docs-sweep" && t.source === "custom"));
+  assert.equal(swarm(["templates", "set", "bad", "--json", JSON.stringify({ roster: [{ role: "ghost", count: 1 }] })]).status, 2);
+  assert.equal(swarm(["templates", "rm", "docs-sweep"]).status, 0);
+  assert.equal(swarm(["templates", "rm", "pair"]).status, 2);
+});
+
+test("start --template puts the roster in the coordinator's first message", () => {
+  const r = swarm(["start", "Fix auth", "--cwd", tmp, "--template", "feature-team"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  const task = last.template.task;
+  assert.match(task, /## Roster/);
+  for (const n of ["worker-1", "worker-2", "verifier-1", "monitor-1"]) assert.ok(task.includes(`@${n}`), n);
+  assert.match(task, /swarm add worker-1 --role worker/);
+  const id = swarmDirs()[0];
+  assert.equal(readJson(id).template, "feature-team");
+  assert.deepEqual(readJson(id).roster, [{ role: "worker", count: 2 }, { role: "verifier", count: 1 }, { role: "monitor", count: 1 }]);
+});
+
+test("start --roster overrides and validates", () => {
+  const r = swarm(["start", "Fix auth", "--cwd", tmp, "--template", "feature-team", "--roster", "worker=1"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const task = JSON.parse(fs.readFileSync(state, "utf8")).lastRun.template.task;
+  assert.ok(task.includes("@worker-1") && !task.includes("@worker-2") && !task.includes("@verifier"));
+  const bad = swarm(["start", "Fix", "--cwd", tmp, "--roster", "ghost=1"], { HC_TERMINAL_ID: "" });
+  assert.equal(bad.status, 2);
+  assert.equal(swarmDirs().length, 1, "no folder for a rejected roster");
+  const solo = swarm(["start", "Alone", "--cwd", tmp, "--template", "solo"], { HC_TERMINAL_ID: "" });
+  assert.equal(solo.status, 0, solo.stderr);
+  assert.ok(!JSON.parse(fs.readFileSync(state, "utf8")).lastRun.template.task.includes("## Roster"));
+});
