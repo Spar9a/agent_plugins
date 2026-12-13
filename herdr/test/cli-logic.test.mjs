@@ -68,3 +68,13 @@ test("coordinator protocol covers the seven steps", () => {
   for (const must of ["swarm new", "swarm open", "swarm add", "verifier", "hc wait --children any", "never hc send --force", "swarm done", "swarm retire", "does no technical work"])
     assert.ok(t.toLowerCase().includes(must.toLowerCase()), `missing: ${must}`);
 });
+
+test("protocols are harness-neutral and know about swarm start", () => {
+  const { protocolText } = require("../bin/swarm.cjs");
+  const c = protocolText("coordinator", { title: "T", id: "x" });
+  assert.ok(!/claude/i.test(c), "coordinator mentions Claude");
+  assert.ok(/already exists|do not run swarm new/i.test(c), "coordinator must skip swarm new when the swarm exists");
+  assert.ok(/swarm config/i.test(c), "coordinator should know roles come from swarm config");
+  const w = protocolText("worker", { name: "p", title: "T", id: "x" });
+  assert.ok(!/claude/i.test(w), "worker mentions Claude");
+});
