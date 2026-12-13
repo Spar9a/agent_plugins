@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-const { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState } = require("../bin/swarm.js");
+const { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState } = require("../bin/swarm.cjs");
 
 test("mentions at word starts only", () => {
   assert.deepEqual(mentions('@parser and (@api-tests) "@docs" mail a@b.com /x@y'), ["parser", "api-tests", "docs"]);
@@ -55,7 +55,7 @@ test("memberState", () => {
 });
 
 test("worker protocol names the worker and its tools", () => {
-  const { protocolText } = require("../bin/swarm.js");
+  const { protocolText } = require("../bin/swarm.cjs");
   const t = protocolText("worker", { name: "parser", title: "Date utils", id: "x" });
   assert.ok(t.startsWith("# Swarm worker protocol"));
   for (const must of ["@parser", "swarm post", "swarm board --mentions parser", "never acknowledge", "DONE", "BLOCKED", "QUESTION @coordinator", "CONTRACT", "NEED", "<hc from=", "do not start agents", "stop at the prompt"])
@@ -63,7 +63,7 @@ test("worker protocol names the worker and its tools", () => {
 });
 
 test("coordinator protocol covers the seven steps", () => {
-  const { protocolText } = require("../bin/swarm.js");
+  const { protocolText } = require("../bin/swarm.cjs");
   const t = protocolText("coordinator", { title: "Date utils", id: "x" });
   for (const must of ["swarm new", "swarm open", "swarm add", "verifier", "hc wait --children any", "never hc send --force", "swarm done", "swarm retire", "does no technical work"])
     assert.ok(t.toLowerCase().includes(must.toLowerCase()), `missing: ${must}`);

@@ -7,8 +7,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const CLI = path.join(here, "..", "bin", "swarm.js");
-const FAKE = path.join(here, "..", "fixtures", "fake-hc.js");
+const CLI = path.join(here, "..", "bin", "swarm.cjs");
+const FAKE = path.join(here, "..", "fixtures", "fake-hc.cjs");
 
 let tmp, home, log, state;
 beforeEach(() => {

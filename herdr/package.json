@@ -1,0 +1,8 @@
+{
+  "name": "herdr-swarm",
+  "private": true,
+  "type": "module",
+  "description": "Herdr mod + CLI + Claude Code skill: Antigravity-style /swarm on herdr-core terminals",
+  "scripts": { "test": "node --test" },
+  "license": "Apache-2.0"
+}

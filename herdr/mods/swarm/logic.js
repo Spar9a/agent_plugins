@@ -1,0 +1,87 @@
+// Pure decisions for the Swarm panel: no `herdr` imports, unit-tested with node.
+
+/** board.jsonl text -> { posts, bad }. Bad lines are counted, never fatal. */
+export function parseBoard(text) {
+  const posts = [];
+  let bad = 0;
+  for (const line of (text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const p = JSON.parse(line);
+      if (typeof p !== "object" || p === null || typeof p.seq !== "number") throw new Error("shape");
+      posts.push({ seq: p.seq, at: p.at ?? 0, from: p.from ?? "?", to: p.to ?? [], kind: p.kind ?? "note", text: p.text ?? "", delivered: p.delivered ?? [], undelivered: p.undelivered ?? [] });
+    } catch {
+      bad++;
+    }
+  }
+  posts.sort((a, b) => a.at - b.at || a.seq - b.seq);
+  return { posts, bad };
+}
+
+const statusWord = (t) => (typeof t?.status === "string" ? t.status : t?.status?.state) ?? null;
+
+export function memberState(status, live) {
+  if (!live) return "retired";
+  if (status === "working") return "active";
+  if (status === "blocked" || status === "error") return "needs_you";
+  return "standing_by";
+}
+
+/** Live terminals carrying swarm labels for `id`, plus swarm.json's retired, in groups. */
+export function groupMembers(terminals, retired, id) {
+  const groups = { active: [], needs_you: [], standing_by: [], retired: [] };
+  for (const t of terminals ?? []) {
+    const l = t.labels ?? {};
+    if (l.swarm !== id || !l["swarm.name"]) continue;
+    const status = statusWord(t);
+    const m = { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, address: t.address, status, since: t.status_ms ?? null, live: true };
+    groups[memberState(status, true)].push(m);
+  }
+  const liveNames = new Set([...groups.active, ...groups.needs_you, ...groups.standing_by].map((m) => m.name));
+  for (const r of retired ?? []) {
+    if (liveNames.has(r.name)) continue;
+    groups.retired.push({ name: r.name, role: r.role ?? "worker", model: r.model ?? null, address: r.address ?? null, status: null, since: r.at ?? null, live: false });
+  }
+  return groups;
+}
+
+/** Posts from, to, or broadcast to `name`; all posts when name is null. */
+export function filterPosts(posts, name) {
+  if (!name) return posts;
+  return posts.filter((p) => p.from === name || (p.to ?? []).includes(name) || (p.to ?? []).includes("all"));
+}
+
+export function colorFor(name, palette) {
+  let sum = 0;
+  for (const ch of name ?? "") sum += ch.charCodeAt(0);
+  return palette[sum % palette.length];
+}
+
+export function duration(ms) {
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
+}
+
+/** Text split into plain and @mention segments (mentions at word starts only). */
+export function splitMentions(text) {
+  const out = [];
+  const re = /(^|[\s(\["'])(@[a-z][a-z0-9_-]*)/gi;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text ?? ""))) {
+    const start = m.index + m[1].length;
+    if (start > last) out.push({ text: text.slice(last, start), mention: false });
+    out.push({ text: m[2], mention: true });
+    last = start + m[2].length;
+  }
+  if (last < (text ?? "").length) out.push({ text: text.slice(last), mention: false });
+  return out;
+}
+
+/** Index of the first post newer than seenSeq, or -1. */
+export function firstNew(posts, seenSeq) {
+  return (posts ?? []).findIndex((p) => p.seq > seenSeq);
+}
