@@ -9,7 +9,7 @@ import { terminals, panes, focused, run, theme, props, home, exec, readTextFile,
 import * as fs from "fs/promises";
 import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows } from "./logic.js";
 
-const WIDE = 900; // px: a tab's width, where board and members sit side by side
+const WIDE = 800; // px: a tab's width, where board and members sit side by side
 const KIND_COLOR = { done: "done", blocked: "blocked", question: "blocked", contract: "working", need: "working" };
 const GROUPS = [["active", "Active"], ["needs_you", "Needs you"], ["standing_by", "Standing by"], ["retired", "Retired"]];
 const WORDS = { working: "working", blocked: "needs you", error: "error", idle: "idle", done: "finished" };
@@ -482,7 +482,7 @@ export default class Swarm extends View {
         .child(h_flex().flex_1().min_h(0).items_start()
           .child(v_flex().flex_1().h_full().min_w(0).min_h(0).child(this.boardView(t, meta, groups)))
           .child(div().w(1).h_full().flex_none().bg(t.border))
-          .child(v_flex().w(420).h_full().flex_none().min_h(0)
+          .child(v_flex().w(360).h_full().flex_none().min_h(0)
             .child(div().px(10).pt(8).text_size(11).font_medium().text_color(t.dim).child("Members"))
             .child(v_flex().flex_1().min_h(0).child(this.membersView(t, meta, groups)))
             .child(div().h(1).flex_none().bg(t.border))

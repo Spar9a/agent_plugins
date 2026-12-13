@@ -13,8 +13,8 @@ skill that turns `/swarm <task>` into a swarm.
 - A pane (opened by `swarm open` beside the coordinator's terminal) or a tab of its own (the
   palette entry **Swarm** runs `tab.new {name: "Swarm", mod: "swarm"}`; `swarm open --tab` selects
   an existing tab named "Swarm" with no terminals in the shown space, else makes one), `surface`
-  background. From 900px wide (a tab) the layout is two columns: the Board with its compose row on
-  the left, and on the right (420px) "Members" over "Config", each with an 11px dim heading and
+  background. From 800px wide (a tab) the layout is two columns: the Board with its compose row on
+  the left, and on the right (360px) "Members" over "Config", each with an 11px dim heading and
   1px `border` lines between; the header then shows no Board / Members / Config tabs. Narrower,
   the three tabs.
 - **Header** (10px side padding, 1px `border` under it): an 8px dot (`working`, pulsing opacity
