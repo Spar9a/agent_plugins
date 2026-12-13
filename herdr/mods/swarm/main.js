@@ -27,9 +27,10 @@ export default class Swarm extends View {
     this.swarms = [];
     this.current = props()?.swarm ?? null;
     this.board = { posts: [], bad: 0 };
-    this.tab = props()?.tab ?? localStorage.getItem("swarm.tab") ?? "board";
+    const firstTab = props()?.tab ?? localStorage.getItem("swarm.tab") ?? "board";
+    this.mainView = firstTab === "new" ? "new" : "board";
+    this.tab = firstTab === "new" ? "board" : firstTab;
     this.side = this.tab === "config" || this.tab === "swarms" ? this.tab : "members";
-    this.mainView = "board";
     this.filter = null;
     this.follow = true;
     this.posting = false;
@@ -93,7 +94,12 @@ export default class Swarm extends View {
     }
     metas.sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
     this.swarms = metas.filter((m) => !m.archived);
-    const want = this.current ?? props()?.swarm ?? this.swarms.find((m) => ACTIVE.has(m.status))?.id ?? this.swarms[0]?.id ?? null;
+    let want = this.current ?? props()?.swarm ?? null;
+    const cur = this.swarms.find((m) => m.id === want);
+    const newestActive = this.swarms.find((m) => ACTIVE.has(m.status));
+    // A pinned copy (props.swarm) stays put; a management copy follows a new swarm once the shown one is over.
+    if (!props()?.swarm && newestActive && (!cur || !ACTIVE.has(cur.status)) && newestActive.id !== want) { want = newestActive.id; this.filter = null; this.selected = null; this.seenAtOpen = this.seen(); }
+    if (!want) want = newestActive?.id ?? this.swarms[0]?.id ?? null;
     this.current = this.swarms.some((m) => m.id === want) ? want : this.swarms[0]?.id ?? null;
     const before = this.board.posts.length;
     const txt = this.current ? await readTextFile(`${this.root}/${this.current}/board.jsonl`) : null;

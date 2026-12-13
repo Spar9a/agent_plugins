@@ -560,8 +560,9 @@ You coordinate the swarm "${title}". You split the work, start the members, keep
 unblocked and report to the person. The coordinator does no technical work itself.
 
 1. If your first message says the swarm already exists (it names a swarm id), do not run
-   \`swarm new\`: you are its @coordinator already. Otherwise \`swarm new "<short title>"\` once.
-   Then \`swarm open\` so the person sees the board.
+   \`swarm new\`: you are its @coordinator already, and the person already sees the board, so
+   do not run \`swarm open\` either. Otherwise \`swarm new "<short title>"\` once, then
+   \`swarm open\` so the person sees the board.
 2. If the first message has a "Roster" section, start exactly those members (their names are
    given) with real briefs before posting the plan; otherwise choose the roster yourself.
    Plan: split the task into scopes that do not collide (by file or package). 2 to 6 workers;
@@ -659,7 +660,7 @@ function cmdStart(pos, flags) {
   const rosterText = names.length
     ? `\n\n## Roster\n\nThe person chose ${templateName ? `the template "${templateName}"` : "this roster"}. Before posting the plan, start exactly these members with swarm add, each with a real brief (goal, owned files, forbidden files, done criteria, verify command, the other members' names):\n${names.map((n) => `- @${n.name}: \`swarm add ${n.name} --role ${n.role} -- "<brief>"\``).join("\n")}\nDo not start others unless the work turns out to need them.`
     : "";
-  const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new. The person's task follows.\n\n## Task\n\n${task}${rosterText}`;
+  const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new, and the person already sees the board, so do not run swarm open. The person's task follows.\n\n## Task\n\n${task}${rosterText}`;
   let launched;
   try {
     launched = launchMember({ id, title, name: "coordinator", role: "coordinator", kind: "coordinator", harnessName, model, args, cwd, task: first, labels });
@@ -674,6 +675,12 @@ function cmdStart(pos, flags) {
   writeMeta(id, fresh);
   if (sent === false) process.stderr.write(`swarm: the task was NOT delivered to the coordinator (${reason ?? "unknown reason"}); hc read ${address}\n`);
   const lines = [`${id}`, `coordinator: ${address} (${harnessName}${model ? `, ${model}` : ""})`];
+  // terminal.keep makes the tab in the shown space: when a terminal started this, show its space first.
+  if (!flags["no-tab"] && myTerminal()) {
+    const ls = herdrApp(["ls"]);
+    const mine = (ls?.spaces ?? []).find((sp) => (sp.tabs ?? []).some((tb) => (tb.terminals ?? []).some((x) => x.terminal === myTerminal())));
+    if (mine && !mine.active) herdrApp(["do", "space.select", JSON.stringify({ id: mine.id })]);
+  }
   const kept = flags["no-tab"] ? null : herdrApp(["do", "terminal.keep", JSON.stringify({ terminal: address, place: "tab" })]);
   if (flags["no-tab"]) {
     lines.push(`running in hc without a pane; show it with: herdr-app do terminal.keep --terminal ${address} --place tab`);
@@ -691,7 +698,7 @@ function cmdStart(pos, flags) {
       lines.push("shown as a Herdr tab; the Swarm tab has the board");
     } else if (found?.pane) {
       const r = herdrApp(["do", "pane.split", JSON.stringify({ direction: "right", pane: found.pane, mod: "swarm", props: { swarm: id } })]);
-      if (r?.pane) herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]);
+      if (r?.pane) { herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]); updateMeta(id, (m) => { m.panel = r.pane; }); }
       lines.push("shown as a Herdr tab with the Swarm panel beside it");
     } else {
       lines.push(`shown as a Herdr tab; open the panel with: herdr-app do tab.new --name Swarm --mod swarm --props '${JSON.stringify({ swarm: id })}'`);
@@ -997,13 +1004,14 @@ function cmdOpen(_pos, flags) {
   }
   const id = requireSwarm(flags);
   const props = { swarm: id };
+  if (readMeta(id).panel && !flags.again) return `the board is already open for ${id} (pane ${readMeta(id).panel}); pass --again for another`;
   const me = myTerminal();
   let pane = null;
   const ls = herdrApp(["ls"]);
   for (const s of ls?.spaces ?? []) for (const t of s.tabs ?? []) for (const x of t.terminals ?? []) if (x.terminal === me) pane = x.pane;
   const cmd = pane ? ["do", "pane.split", JSON.stringify({ direction: "right", pane, mod: "swarm", props })] : ["do", "tab.new", JSON.stringify({ name: "Swarm", mod: "swarm", props })];
   const r = herdrApp(cmd);
-  if (r?.pane) herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]);
+  if (r?.pane) { herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]); updateMeta(id, (m) => { m.panel = r.pane; }); }
   if (!r || r.error) return `Herdr window not reachable (${r?.error ?? "no window"}); the swarm still runs. Open later with: herdr-app do tab.new --name Swarm --mod swarm --props '${JSON.stringify(props)}'`;
   return `opened the Swarm panel${pane ? " beside this terminal" : " as a tab"}`;
 }
