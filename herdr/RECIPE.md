@@ -157,6 +157,12 @@ the TUI pages were left out. Where the mockup shows dollars, the panel shows "�
   prints what every worker is told.
 - `install.sh` / `uninstall.sh`; `node --test` with a fake `hc` in `fixtures/`.
 
+## Graph and the plan editor
+
+Two canvases share one renderer (`graphLayout`, `elbow`, `connector`, `planToGraph` in `logic.js`). **Graph** (main view toggle Board | Graph, or the Graph tab when narrow): a `div().relative()` filled with absolutely positioned cards (`NODE_W` 236 × `NODE_H` 92, scaled by zoom), elbow connectors for the reports tree (a div with `border_l` + `border_b` + `rounded_bl`), and L-shaped connectors with a small label pill for verifies (done color) and merges (working color) links; same-column links loop out on the right. Drag: `on_mouse_down` on a card stores the drag, the root's `on_window_mouse_move` / `on_window_mouse_up` move and release it; a press on empty canvas pans; `on_scroll_wheel` pans; `on_pinch` zooms; positions, pan and zoom persist in `localStorage` under `swarm.graph.<id>`. Nodes come from `swarm plan --json` merged with live terminals; planned members render at 55 % opacity. Bottom-left strip: running · needs input · standing by · retired; bottom-right: − 100% + ⤢.
+
+**New swarm** replaces the roster list with the same canvas at 480 px: `add:` chips per role (`withNode`), a × on each card (`withoutNode`), and a settings panel under the canvas for the selected card: name (Enter renames, `setMember`), role chips, harness chips (role default, built-in, virtual), model, goal, and Reports to / Verified by / Merged by chips (`setReports`, `toggleEdge`). Template chips load `template.plan` or `planFromRosterLite(roster)`; **Save as template** writes `templates set <name> --json {plan}`; Start swarm sends `--plan <json>` (and `--template solo` when the canvas is empty).
+
 ## Branches (worktrees)
 
 For swarms whose `swarm.json` has `git.worktrees`, the console asks `swarm branches --json` on every reload. Member cards get a third line in the branch's color: `w1 ↑2 ↓0 · not merged`, `· merged`, `· uncommitted changes`, or `· branch missing`, and a **Merge** action while the branch has unmerged commits. Under the member groups an "Integration" box shows `integration · N commits ahead of main`, the PR link once `finish` opened one (click runs `open <url>`), **Open all panes** (`swarm open-all`) and **Finish → PR** (confirm; `--force` when branches are unmerged, the label says so). The New swarm form has a "git worktree per member" checkbox that passes `--no-worktrees` when off.

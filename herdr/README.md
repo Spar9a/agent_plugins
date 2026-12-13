@@ -185,6 +185,30 @@ machine rather than a chosen subset; Claude resets are not redeemed here because
 Claude's sign-in token; and the readers keep no cache of their own except Claude Code's and
 Codex's, whose Codex parser is a reduced version of t3code's.
 
+## The graph: design a swarm, watch it run
+
+**Graph** (next to the status pill in a wide Swarm tab, or the Graph tab in a narrow pane) draws one swarm as a map: the coordinator at the root, members hanging off it by elbow lines, each card with status, task, harness · model and branch state. Drag cards to arrange, scroll to pan, pinch or ± to zoom; click a card for Open, Message, Merge or Approve. Members the plan names but nobody started yet show dimmed as "planned".
+
+**New swarm** uses the same canvas to design the swarm before it runs. Role chips add members under the coordinator; selecting a member opens its settings: name, role, harness (role default, built-in or virtual), model, a one-line goal, and three kinds of connection to other members:
+
+| Line | Meaning |
+|---|---|
+| **reports to** | who receives the member's DONE / BLOCKED / QUESTION when nobody is mentioned (default: the coordinator; exactly one) |
+| **verifies** | the verifier that also receives the member's DONE |
+| **merges** | the integrator that also receives the member's DONE |
+
+The lines are the swarm's wiring, not a drawing: `swarm post` routes along them, each member's first message says who hears from it and whose work it verifies or merges, and the coordinator's Roster section lists the connections. Templates loaded on the canvas can be edited and saved back as a template (**Save as template**), plan included; `feature-team`, `pair` and `pipeline` get their wiring derived from the roster (every worker verified by each verifier and merged by each integrator). Start swarm passes the plan to `swarm start --plan`.
+
+```
+swarm start "<task>" --plan '{"members":[…],"edges":[…]}' | --plan plan.json
+swarm add <name> -- "<brief>"                      role, harness, model and connections come from the plan when <name> is in it
+swarm add <name> --reports-to X --verified-by V --merged-by I -- "<brief>"   an ad-hoc member with its own wiring
+swarm plan [--json]                                the swarm's plan as it stands: started and planned members, every edge
+swarm templates set <name> --json '{"plan": {…}}'  a template that is a graph
+```
+
+A plan is `{ members: [{ name, role, harness, model, goal }], edges: [{ from, to, kind: "reports" | "verifies" | "merges" }] }`; edges point from the member to whoever hears from it. Validation refuses unknown roles, duplicate or reserved names, edges to unknown members, more than one reports target, and reports cycles.
+
 ## Worktrees, merging and the loop
 
 In a git folder every member works in its own worktree on its own branch, so parallel workers never collide:
