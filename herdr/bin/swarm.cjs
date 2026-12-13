@@ -1181,6 +1181,14 @@ function cmdRedeliver(_pos, flags) {
     recordDelivery(id, p.seq, got);
     count += got.length;
   }
+  // Kept first messages without a board post (the coordinator's task from swarm start): resend once the member can take input.
+  for (const f of fs.existsSync(dir(id)) ? fs.readdirSync(dir(id)).filter((x) => /^first-.+\.md$/.test(x)) : []) {
+    const name = f.slice(6, -3);
+    const m = members.find((x) => x.name === name);
+    if (!m || m.status === "blocked" || m.status === "error") continue;
+    const kept = fs.readFileSync(path.join(dir(id), f), "utf8");
+    if (hc(["send", m.address, kept]).ok) { fs.unlinkSync(path.join(dir(id), f)); count++; }
+  }
   return `redelivered ${count}`;
 }
 

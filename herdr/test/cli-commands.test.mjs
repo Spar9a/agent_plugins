@@ -751,3 +751,24 @@ test("swarm works when herdr-harness is not installed", () => {
   const id = newSwarm();
   assert.equal(swarm(["add", "w1", "--", "Do x"], { SWARM_HARNESS_CLI: "/nonexistent/herdr-harness" }).status, 0);
 });
+
+test("redeliver resends a coordinator's kept first message once it is no longer blocked", () => {
+  setState({ firstMessageFails: true, terminals: [] });
+  const r = swarm(["start", "Kept", "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const id = r.stdout.split("\n")[0].trim();
+  const kept = path.join(home, id, "first-coordinator.md");
+  assert.ok(fs.existsSync(kept));
+  const addr = readJson(id).coordinator;
+  // still blocked: nothing is sent, the file stays
+  const st = JSON.parse(fs.readFileSync(state, "utf8"));
+  st.firstMessageFails = false; st.terminals.find((t) => t.address === addr).status = { state: "blocked" }; setState(st);
+  assert.match(swarm(["redeliver", "--swarm", id], { HC_TERMINAL_ID: "" }).stdout, /redelivered 0/);
+  assert.ok(fs.existsSync(kept));
+  // idle again: the whole first message goes out and the file is removed
+  st.terminals.find((t) => t.address === addr).status = { state: "idle" }; setState(st);
+  assert.match(swarm(["redeliver", "--swarm", id], { HC_TERMINAL_ID: "" }).stdout, /redelivered 1/);
+  assert.ok(!fs.existsSync(kept));
+  const sent = hcLog().filter((a) => a[0] === "send" && a[1] === addr).pop();
+  assert.match(sent[2], /## Task/); assert.match(sent[2], /Kept/);
+});
