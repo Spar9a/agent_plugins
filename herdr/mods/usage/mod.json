@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Usage",
+  "palette": [
+    { "title": "Usage: cost", "command": "tab.new", "args": { "name": "Usage", "mod": "usage", "props": { "metric": "cost" } }, "words": "spend tokens price cost tracking" },
+    { "title": "Usage: limits", "command": "tab.new", "args": { "name": "Usage", "mod": "usage", "props": { "metric": "limits" } }, "words": "quota rate limit session weekly" }
+  ]
+}

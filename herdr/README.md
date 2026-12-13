@@ -32,8 +32,9 @@ cd herd_worksetup
 sh install.sh
 ```
 
-This puts the mod in `~/.config/herdr-app/mods/swarm`, the CLI at `~/.local/bin/swarm` and the
-skill in `~/.claude/skills/swarm`. `sh uninstall.sh` removes them; boards are kept.
+This puts the mods in `~/.config/herdr-app/mods/swarm` and `mods/usage`, the CLIs at
+`~/.local/bin/swarm` and `~/.local/bin/herdr-usage`, and the skill in `~/.claude/skills/swarm`.
+`sh uninstall.sh` removes them; boards and usage caches are kept.
 
 ## Use
 
@@ -59,6 +60,40 @@ swarm retire parser --reason merged                # ends its terminal (permanen
 swarm done                                         # mark the swarm finished
 ```
 
+## Usage: cost, tokens and limits
+
+A second mod in this repo: t3code's Usage page for Herdr. Open **Usage: cost** or **Usage: limits**
+from the command palette (or `herdr-app do tab.new --name Usage --mod usage`).
+
+- **Cost** and **Tokens** (Past 24h, 7, 30 or 90 days): the total, each provider's share, a daily
+  (hourly for 24h) bar chart, totals (processed, cached and uncached input, output, cache
+  savings), cost by type and by speed, and a breakdown by model or by day. Costs are an API-price
+  estimate: transcripts under `~/.claude/projects` and `~/.codex/sessions` priced with LiteLLM's
+  public table, fetched at most once a day.
+- **Limits**: the session, weekly, per-model and monthly windows of the accounts Claude Code and
+  Codex are signed in to, with what is left, a mark for even pace and the time to reset. The
+  figures come from the CLIs themselves (`claude` over its control channel, `codex app-server`);
+  no credential is read and no prompt is sent.
+- The chips in the header hide a provider; the choice, tab and period are remembered.
+
+The same numbers are in the terminal:
+
+```sh
+herdr-usage summary --days 30    # 1, 7, 30 or 90; --json for the panel's data
+herdr-usage limits               # --cached for the last report
+```
+
+State is in `~/.herdr/usage`: `scan.json` (parsed transcripts, by file size and time),
+`prices.json`, `limits.json`. A model LiteLLM does not list shows as **Unpriced**; price it
+yourself in `~/.herdr/usage/price-overrides.json`, in USD per million tokens:
+`{ "my-model": { "input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75 } }`.
+A shown panel answers `usage.cost`, `usage.tokens`, `usage.limits` and `usage.refresh`: bind them
+in `keys.json`, or run `herdr-app do usage.limits`.
+
+Not carried over from t3code: other providers (Cursor, OpenCode, Grok, Pi, Antigravity), remote
+environments, the per-model dialog, the price editor and reset credits. Codex transcripts are
+read with a reduced version of t3code's parser.
+
 ## Where things live
 
 | Path | What |
@@ -66,6 +101,7 @@ swarm done                                         # mark the swarm finished
 | `~/.herdr/swarms/<id>/swarm.json` | title, coordinator, status, retired members |
 | `~/.herdr/swarms/<id>/board.jsonl` | the board, one post per line, append-only |
 | `hc` labels `swarm=<id>`, `swarm.name`, `swarm.role`, `swarm.model` | the roster: live members are labeled terminals |
+| `~/.herdr/usage/` | Usage: scan cache, price table, last limits, your price overrides |
 
 ## Caveats
 
