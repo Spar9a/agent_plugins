@@ -68,7 +68,8 @@ test("add runs hc run with labels and posts assign", () => {
   assert.equal(run[run.indexOf("--name") + 1], "parser");
   assert.ok(run.includes(`swarm=${id}`) && run.includes("swarm.name=parser") && run.includes("swarm.role=worker") && run.includes("swarm.model=opus"));
   const dash = run.indexOf("--");
-  assert.deepEqual(run.slice(dash + 1, dash + 8), ["claude", "--model", "opus", "--permission-mode", "acceptEdits", "--allowedTools", "Bash(swarm:*)"]);
+  assert.deepEqual(run.slice(dash + 1, dash + 6), ["claude", "--model", "opus", "--permission-mode", "acceptEdits", "--allowedTools"]);
+  assert.deepEqual(run.slice(dash + 6, dash + 8), ["Bash(swarm:*)", "--"]);
   const first = run[run.length - 1];
   assert.ok(first.startsWith("# Swarm worker protocol"), first.slice(0, 40));
   assert.ok(first.endsWith("Own src/parse.js. Run npm test."));

@@ -294,7 +294,8 @@ function cmdAdd(pos, flags, brief) {
   const first = `${protocolText("worker", { name, title: meta.title, id, role })}\n\n## Your brief\n\n${brief}`;
   const perm = flags["permission-mode"] ? String(flags["permission-mode"]) : null;
   // Workers report with `swarm post`; without this every post would be a permission prompt.
-  const argv = ["claude", ...(model ? ["--model", model] : []), ...(perm ? ["--permission-mode", perm] : []), "--allowedTools", "Bash(swarm:*)", first];
+  // --allowedTools is variadic: the prompt goes after `--` or it is read as a tool name.
+  const argv = ["claude", ...(model ? ["--model", model] : []), ...(perm ? ["--permission-mode", perm] : []), "--allowedTools", "Bash(swarm:*)", "--", first];
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, ...(model ? [`swarm.model=${model}`] : [])];
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : meta.cwd;
   const args = ["run", "--bg", "--outlive-parent", "--name", name, "--cwd", cwd];
