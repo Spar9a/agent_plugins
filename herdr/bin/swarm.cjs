@@ -281,7 +281,7 @@ function cmdNew(pos, flags) {
 function cmdAdd(pos, flags, brief) {
   const id = requireSwarm(flags);
   const name = pos[0];
-  if (!name) throw new Usage("usage: swarm add <name> [--role worker|verifier|monitor] [--model M] [--cwd DIR] [--agent claude] -- \"<brief>\"");
+  if (!name) throw new Usage("usage: swarm add <name> [--role worker|verifier|monitor] [--model M] [--cwd DIR] [--permission-mode M] [--agent claude] -- \"<brief>\"");
   if (!validName(name)) throw new Usage(`invalid name "${name}": a-z, 0-9, - and _, starting with a letter, max 32; not all/you/coordinator`);
   if (!brief) throw new Usage("a brief is required after --");
   const role = String(flags.role ?? "worker");
@@ -292,7 +292,8 @@ function cmdAdd(pos, flags, brief) {
   if (agent !== "claude") throw new Usage(`agent "${agent}" is not wired yet; only claude for now`);
   const model = flags.model ? String(flags.model) : null;
   const first = `${protocolText("worker", { name, title: meta.title, id, role })}\n\n## Your brief\n\n${brief}`;
-  const argv = ["claude", ...(model ? ["--model", model] : []), first];
+  const perm = flags["permission-mode"] ? String(flags["permission-mode"]) : null;
+  const argv = ["claude", ...(model ? ["--model", model] : []), ...(perm ? ["--permission-mode", perm] : []), first];
   const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, ...(model ? [`swarm.model=${model}`] : [])];
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : meta.cwd;
   const args = ["run", "--bg", "--outlive-parent", "--name", name, "--cwd", cwd];
@@ -434,7 +435,7 @@ function cmdProtocol(pos, flags) {
 const HELP = `swarm: a coordinator, parallel workers and a live @mention board on herdr-core terminals
 
   swarm new "<title>" [--cwd DIR]                 start a swarm; this terminal becomes @coordinator
-  swarm add <name> [--role worker|verifier|monitor] [--model M] [--cwd DIR] -- "<brief>"
+  swarm add <name> [--role worker|verifier|monitor] [--model M] [--cwd DIR] [--permission-mode M] -- "<brief>"
                                                   start a Claude Code worker with its brief
   swarm post [--as NAME] [--kind KIND] "<text>"   post; @name and @all wake those members
   swarm board [--since SEQ] [--last N] [--mentions NAME] [--json]

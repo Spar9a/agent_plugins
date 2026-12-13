@@ -61,14 +61,14 @@ test("post with no mention and no swarm exits 2", () => {
 
 test("add runs hc run with labels and posts assign", () => {
   const id = newSwarm();
-  const r = swarm(["add", "parser", "--role", "worker", "--model", "opus", "--", "Own src/parse.js. Run npm test."]);
+  const r = swarm(["add", "parser", "--role", "worker", "--model", "opus", "--permission-mode", "acceptEdits", "--", "Own src/parse.js. Run npm test."]);
   assert.equal(r.status, 0, r.stderr);
   const run = hcLog().find((a) => a[0] === "run");
   assert.ok(run.includes("--bg") && run.includes("--outlive-parent"));
   assert.equal(run[run.indexOf("--name") + 1], "parser");
   assert.ok(run.includes(`swarm=${id}`) && run.includes("swarm.name=parser") && run.includes("swarm.role=worker") && run.includes("swarm.model=opus"));
   const dash = run.indexOf("--");
-  assert.deepEqual(run.slice(dash + 1, dash + 4), ["claude", "--model", "opus"]);
+  assert.deepEqual(run.slice(dash + 1, dash + 6), ["claude", "--model", "opus", "--permission-mode", "acceptEdits"]);
   const first = run[run.length - 1];
   assert.ok(first.startsWith("# Swarm worker protocol"), first.slice(0, 40));
   assert.ok(first.endsWith("Own src/parse.js. Run npm test."));
