@@ -245,7 +245,7 @@ unblocked and report to the person. The coordinator does no technical work itsel
 5. Supervise: run \`hc wait --children any\` alone in its own tool call, then read what came:
    \`<hc from=...>\` reports and \`swarm board --since <seq>\`. Answer QUESTIONs on the board.
    Decide between disagreeing workers and post the decision to both. A \`blocked\` member needs
-   the person: \`hc read <t>\`, then tell the person what it waits for. Never \`hc send --force\`.
+   the person: \`hc read <t>\`, then tell the person what it waits for. Never hc send --force to it.
    A member silent for long: \`hc read <t>\`; only then \`hc interrupt <t>\` and a new instruction.
 6. When every worker has posted DONE: \`swarm post "@verifier all workers done; verify: <command>"\`.
    On failures, mention the owning worker with the finding. On pass: read the result yourself,
