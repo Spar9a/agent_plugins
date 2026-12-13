@@ -19,8 +19,11 @@ a live, append-only board you can watch and post to.
 - **Post as `@you`** from the panel; the person is a member too.
 - **Works with the window closed.** Routing lives in the `swarm` CLI on herdr-core, not in the
   window. The panel only watches.
-- **Agent-agnostic core.** Board, roster and routing are plain files and `hc` labels. Only the
-  launch command and the skill are Claude Code specific today (`swarm add --agent` is the seam).
+- **Declarative roles, any harness.** `~/.herdr/swarm/roles/<role>.md` says, per role, the
+  harness (Claude Code, Codex, pi, OpenCode, cursor-agent, goose), the model, extra launch args
+  and the role prompt. The panel's **Config** tab edits them in place, and **Start swarm** launches
+  the coordinator in whatever harness you chose. Members launch through herdr-core templates, so
+  the first message is typed after the agent is ready, the same way for every harness.
 
 ## Install
 
@@ -46,13 +49,49 @@ This puts the mods in `~/.config/herdr-app/mods/swarm` and `mods/usage`, the CLI
 The panel is also in the command palette (**Swarm board**) and opens as a tab with
 `herdr-app do tab.new --name Swarm --mod swarm`. Use `‹ ›` in its header to switch between swarms.
 
+### Config: roles and harnesses
+
+The **Config** tab (or `swarm config`) lists the roles: `coordinator`, `worker`, `verifier`,
+`monitor` are built in; add your own (`reviewer`, `tester`). Click a role to set its harness,
+model, args and prompt; the swarm protocol is appended to the prompt automatically. Each role is
+one file:
+
+```
+~/.herdr/swarm/roles/worker.md
+---
+harness: codex
+model: gpt-5.3-codex
+args:
+description: Owns one scope: the files its brief names, nothing else.
+---
+You are a worker. You own exactly the files your brief names …
+```
+
+Type a task in the Config tab's box and press **Start swarm**: the coordinator role starts in a new
+Herdr tab (in the focused terminal's folder) with the panel beside it. From the CLI:
+`swarm start "<task>" [--cwd DIR]`.
+
+`swarm harnesses` shows the harness table and what is installed. Each harness has safe default
+args for workers and coordinators (`harnesses.json` next to `roles/` overrides any field):
+
+| harness | launch | worker defaults |
+|---|---|---|
+| claude | `claude --model M` | `--allowedTools "Bash(swarm post:*) Bash(swarm board:*) …"` |
+| codex | `codex --no-daemon -m M` | `-a never -s workspace-write`, network on, `~/.herdr` writable |
+| pi | `pi --model M` | none (pi does not prompt) |
+| opencode | `opencode -m M` | `OPENCODE_CONFIG_CONTENT` allowing `swarm *` |
+| cursor-agent | `cursor-agent --model M` | `-f` |
+| goose | `GOOSE_MODEL=M goose session` | none; Herdr shows no status for goose |
+
 ### The CLI
 
 Agents and people use the same commands (`swarm help`):
 
 ```sh
 swarm new "Date utils tests"                       # this terminal becomes @coordinator
-swarm add parser --role worker -- "<brief>"        # a Claude Code worker; --role verifier|monitor, --model M, --permission-mode M
+swarm start "Add tests for src/date.ts"            # or: a new swarm whose coordinator is launched from its role
+swarm add parser --role worker -- "<brief>"        # a member from its role's harness/model/prompt; --harness, --model, --args override
+swarm config [show|set|reset|rm] <role>            # the roles; swarm harnesses: the harness table
 swarm post "@parser @docs sync on the date format" # delivered to both
 swarm board --since 12 --mentions parser           # what @parser needs to read
 swarm members                                      # roster with states
@@ -133,10 +172,20 @@ Codex's, whose Codex parser is a reduced version of t3code's.
 |---|---|
 | `~/.herdr/swarms/<id>/swarm.json` | title, coordinator, status, retired members |
 | `~/.herdr/swarms/<id>/board.jsonl` | the board, one post per line, append-only |
-| `hc` labels `swarm=<id>`, `swarm.name`, `swarm.role`, `swarm.model` | the roster: live members are labeled terminals |
+| `hc` labels `swarm=<id>`, `swarm.name`, `swarm.role`, `swarm.harness`, `swarm.model` | the roster: live members are labeled terminals |
+| `~/.herdr/swarm/roles/<role>.md`, `~/.herdr/swarm/harnesses.json` | the config: roles and harness overrides |
 | `~/.herdr/usage/` | Usage: scan cache, price table, last limits, your price overrides |
 
 ## Caveats
+
+- Members run with herdr-core's environment, not your interactive shell's: an agent that needs an
+  API key or login exported only in `.zshrc` will start and then fail to answer. Log the agent in
+  once (`pi /login`, `codex login`) or export the key where login shells see it.
+- Codex: a "Hooks need review" dialog at start is not yet recognized by Herdr as `blocked`
+  (the member shows as starting); answer it once in its terminal. Pick a model your Codex account
+  allows in the `worker` role, or the worker errors on its first turn. Herdr lacks status for goose.
+- Installed-harness detection uses the PATH Herdr's app sees, which can be narrower than your
+  shell's (a harness installed under `~/.opencode/bin` may show as "not installed" but still run).
 
 - Workers start as `claude [--permission-mode <m>] --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"`,
   so they can read and post without prompts; starting, retiring or ending stays a prompt, and
