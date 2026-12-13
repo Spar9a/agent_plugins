@@ -158,7 +158,7 @@ export default class Swarm extends View {
     const text = this.startInput.value().trim();
     if (!text || this.starting) return;
     this.starting = true;
-    const cwd = focused()?.cwd ?? home();
+    const cwd = this.lastCwd ?? home();
     cx.spawn(async (cx) => {
       try {
         const r = await this.cli(["start", text, "--cwd", cwd]);
@@ -268,7 +268,8 @@ export default class Swarm extends View {
         ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
         : div().id("start").flex_none().h(30).px(10).rounded(8).bg(this.startInput.value().trim() ? t.solid : t.raised).text_color(this.startInput.value().trim() ? t.solid_foreground : t.dim).text_size(12).font_medium().flex().items_center().cursor_pointer()
           .hover((s) => s.opacity(0.9)).on_click((_e, cx) => this.startSwarm(cx)).child("Start swarm"));
-    const hint = div().px(10).pb(6).text_size(10.5).text_color(t.dim).child(`Starts the coordinator role in its own tab, in the folder of the focused terminal. Roles below decide each member's harness, model and prompt.`);
+    const where = (this.lastCwd ?? home()).replace(home(), "~");
+    const hint = div().px(10).pb(6).text_size(10.5).text_color(t.dim).child(`Starts the coordinator role in its own tab, in ${where} (the last focused terminal's folder). Roles below decide each member's harness, model and prompt.`);
     const row = (r) => h_flex().id(`role-${r.name}`).px(10).h(30).gap(8).flex_none().rounded(8).items_center().cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click(() => openRole(r.name))
       .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(r.name))
@@ -450,6 +451,9 @@ export default class Swarm extends View {
     const t = theme();
     if (props()?.view === "menu") return this.menu(t);
     if (props()?.view === "role") return this.roleView(t);
+    // A mod pane has no cwd of its own: remember the last terminal that had focus.
+    const fc = focused()?.cwd;
+    if (fc) this.lastCwd = fc;
     const meta = this.swarms.find((m) => m.id === this.current);
     // A "Message" pick in the popup lands in this copy's compose field.
     const compose = shared("swarm.compose");

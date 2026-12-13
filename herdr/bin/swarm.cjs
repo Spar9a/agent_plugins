@@ -114,24 +114,35 @@ function serializeRoleFile(meta, prompt) {
   return `---\n${lines.join("\n")}\n---\n${prompt ?? ""}`;
 }
 
-const validRole = (name) => validName(name);
+/** Role names are file names, not member names: `coordinator` is a role. */
+const validRole = (name) => typeof name === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(name);
+const NO_CONTROL = (v) => typeof v !== "string" || !/[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(v);
+/** Flags that turn off an agent's permission prompts: the person's call, never a role's or a coordinator's. */
+const BYPASS = /--permission-mode[= ]bypassPermissions|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo\b|danger-full-access|--full-auto\b|--auto\b/;
+function assertNoBypass(text, where) {
+  if (text && BYPASS.test(text) && !process.env.SWARM_ALLOW_BYPASS) throw new Usage(`${where} turns off the agent's permission prompts; that is the person's call: set SWARM_ALLOW_BYPASS=1 to allow it`);
+}
+function assertOneLine(value, what) {
+  if (!NO_CONTROL(value)) throw new Usage(`${what} must be a single line without control characters`);
+}
 
 const BUILTIN_HARNESSES = {
   claude: {
     command: "claude",
     modelFlag: "--model M",
     workerArgs: '--allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"',
-    coordinatorArgs: '--allowedTools "Bash(swarm:*) Bash(hc wait:*) Bash(hc read:*) Bash(hc get:*) Bash(hc ls:*)"',
+    coordinatorArgs: '--allowedTools "Bash(swarm new:*) Bash(swarm add:*) Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm retire:*) Bash(swarm done:*) Bash(swarm open:*) Bash(swarm redeliver:*) Bash(swarm protocol:*) Bash(hc wait:*) Bash(hc read:*) Bash(hc get:*) Bash(hc ls:*)"',
   },
   codex: {
     command: "codex --no-daemon",
     modelFlag: "-m M",
     // hc's command parser strips double quotes, so the TOML array is single-quoted whole.
     workerArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr"]'`,
-    coordinatorArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr"]'`,
+    coordinatorArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr","<home>/.config/herdr-core"]'`,
   },
   pi: { command: "pi", modelFlag: "--model M", workerArgs: "", coordinatorArgs: "" },
   opencode: {
+    binary: "opencode",
     command: `env OPENCODE_CONFIG_CONTENT='{"permission":{"bash":{"swarm *":"allow"}}}' opencode`,
     modelFlag: "-m M",
     workerArgs: "",
@@ -351,7 +362,7 @@ function systemPost(id, text) {
 const configHome = () => process.env.SWARM_CONFIG_HOME || path.join(os.homedir(), ".herdr", "swarm");
 const rolesDir = () => path.join(configHome(), "roles");
 const roleFile = (name) => path.join(rolesDir(), `${name}.md`);
-const templatesDir = () => process.env.SWARM_TEMPLATES || path.join(os.homedir(), ".config", "herdr-core", "templates");
+const templatesDir = () => process.env.SWARM_TEMPLATES || path.join(process.env.HERDR_CORE_HOME || path.join(os.homedir(), ".config", "herdr-core"), "templates");
 
 function loadHarnesses() {
   const file = path.join(configHome(), "harnesses.json");
@@ -360,9 +371,12 @@ function loadHarnesses() {
   return mergeHarnesses(BUILTIN_HARNESSES, overrides);
 }
 
-/** The binary a harness command runs: the first word that is not `env` or a K=V assignment. */
+/** The binary a harness command runs: `binary` when given, else the first shell word that is
+ *  not `env` or a K=V assignment (quotes honored, so `env X='{"a b"}' opencode` gives opencode). */
 function harnessBinary(h) {
-  return (h.command ?? "").split(/\s+/).find((w) => w && w !== "env" && !w.includes("=")) ?? "";
+  if (h.binary) return h.binary;
+  const words = (h.command ?? "").match(/'[^']*'|"[^"]*"|\S+/g) ?? [];
+  return words.map((w) => w.replace(/^['"]|['"]$/g, "")).find((w) => w && w !== "env" && !w.includes("=")) ?? "";
 }
 
 function harnessInstalled(name, h) {
@@ -398,11 +412,15 @@ function launchMember({ id, title, name, role, kind, harnessName, model, args, c
   const harnesses = loadHarnesses();
   const h = harnesses[harnessName];
   if (!h) throw new Usage(`role "${role}" names an unknown harness "${harnessName}" (known: ${Object.keys(harnesses).join(", ")}); fix it with swarm config set ${role} --json '{"harness":"claude"}'`);
-  if (!harnessInstalled(harnessName, h)) throw new Usage(`harness "${harnessName}" is not installed here (no ${harnessBinary(h) || harnessName} on PATH)`);
+  // Advisory only: hc launches in its own environment, whose PATH can differ from this one.
+  if (!harnessInstalled(harnessName, h)) process.stderr.write(`swarm: "${harnessBinary(h) || harnessName}" is not found on this PATH; starting anyway (herdr-core resolves it in its own environment)\n`);
   const roles = loadRoles();
   const def = roles[role];
   const prompt = def?.prompt ?? "";
+  assertOneLine(model, "model"); assertOneLine(args, "args");
   const command = launchCommand(h, { model, args, kind, home: os.homedir() });
+  assertNoBypass(command, `the ${role} launch command`);
+  assertOneLine(command, "the launch command");
   const tname = `swarm-${name}-${process.pid}`;
   const body = `${prompt}\n\n${protocolText(kind, { name, title, id })}`;
   fs.mkdirSync(templatesDir(), { recursive: true });
@@ -534,7 +552,7 @@ function cmdAdd(pos, flags, brief) {
   const perm = flags["permission-mode"] ? String(flags["permission-mode"]) : null;
   if (perm) {
     if (harnessName !== "claude") throw new Usage("--permission-mode is a Claude Code flag; put other harnesses' flags in --args or the role's args");
-    if (perm === "bypassPermissions" && !process.env.SWARM_ALLOW_BYPASS) throw new Usage("--permission-mode bypassPermissions is the person's call: set SWARM_ALLOW_BYPASS=1 to allow it");
+    assertOneLine(perm, "permission-mode");
     args = `${args} --permission-mode ${perm}`.trim();
   }
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : meta.cwd;
@@ -556,12 +574,25 @@ function cmdStart(pos, flags) {
   const harnessName = String(flags.harness ?? def.harness);
   const model = flags.model != null ? String(flags.model) : def.model || null;
   const args = flags.args != null ? String(flags.args) : def.args || "";
+  // Everything that can be refused is refused before a swarm folder exists.
+  const h = loadHarnesses()[harnessName];
+  if (!h) throw new Usage(`unknown harness "${harnessName}" (known: ${Object.keys(loadHarnesses()).join(", ")})`);
+  assertOneLine(model, "model"); assertOneLine(args, "args");
+  assertNoBypass(launchCommand(h, { model, args, kind: "coordinator", home: os.homedir() }), "the coordinator launch command");
   const meta = createSwarm(title, cwd, null);
   const id = meta.id;
-  systemPost(id, `Swarm "${title}" started from the panel; coordinator launching (${harnessName}).`);
+  systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
   const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new. The person's task follows.\n\n## Task\n\n${task}`;
-  const { address, sent, reason } = launchMember({ id, title, name: "coordinator", role: "coordinator", kind: "coordinator", harnessName, model, args, cwd, task: first, labels });
+  let launched;
+  try {
+    launched = launchMember({ id, title, name: "coordinator", role: "coordinator", kind: "coordinator", harnessName, model, args, cwd, task: first, labels });
+  } catch (e) {
+    const m = readMeta(id); m.status = "failed"; m.error = e.message; writeMeta(id, m);
+    systemPost(id, `Coordinator launch failed: ${e.message}`);
+    throw e;
+  }
+  const { address, sent, reason } = launched;
   const fresh = readMeta(id);
   fresh.coordinator = address;
   writeMeta(id, fresh);
@@ -609,6 +640,9 @@ function cmdConfig(pos, flags) {
     try { patch = JSON.parse(String(flags.json ?? "")); } catch { throw new Usage("usage: swarm config set <role> --json '{\"harness\",\"model\",\"args\",\"description\",\"prompt\"}'"); }
     const base = roles[role] ?? { harness: "claude", model: "", args: "", description: "", prompt: "" };
     const next = { harness: patch.harness ?? base.harness, model: patch.model ?? base.model, args: patch.args ?? base.args, description: patch.description ?? base.description, prompt: patch.prompt ?? base.prompt };
+    for (const k of ["harness", "model", "args", "description"]) { if (typeof next[k] !== "string") throw new Usage(`${k} must be a string`); assertOneLine(next[k], k); }
+    if (typeof next.prompt !== "string") throw new Usage("prompt must be a string");
+    assertNoBypass(next.args, `the ${role} role's args`);
     const harnesses = loadHarnesses();
     if (!harnesses[next.harness]) throw new Usage(`unknown harness "${next.harness}" (known: ${Object.keys(harnesses).join(", ")}); add it to ${path.join(configHome(), "harnesses.json")}`);
     fs.mkdirSync(rolesDir(), { recursive: true });
@@ -766,7 +800,8 @@ function cmdProtocol(pos, flags) {
 const HELP = `swarm: a coordinator, parallel workers and a live @mention board on herdr-core terminals
 
   swarm new "<title>" [--cwd DIR]                 start a swarm; this terminal becomes @coordinator
-  swarm start "<task>" [--title T] [--cwd DIR]    start a swarm and launch the coordinator role (any harness)
+  swarm start "<task>" [--title T] [--cwd DIR] [--harness H] [--model M] [--args "…"]
+                                                  start a swarm and launch the coordinator role (any harness)
   swarm add <name> [--role ROLE] [--harness H] [--model M] [--args "…"] [--cwd DIR] -- "<brief>"
                                                   start a member from its role's harness, model and prompt
   swarm config [show|set|reset|rm] <role> [--json]  the roles: harness, model, args, prompt (~/.herdr/swarm/roles)
@@ -782,6 +817,9 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
 The current swarm is the caller's own (hc labels), else --swarm <id> / $SWARM_ID, else the newest live one.
 Files: ${swarmHome()}/<id>/{swarm.json,board.jsonl}`;
 
+const VALUE_FLAGS = new Set(["args", "model", "harness", "title", "cwd", "reason", "swarm", "as", "kind", "since", "last", "mentions", "role", "permission-mode", "name", "agent"]);
+
+/** `--k v`, `--k=v`, bare `--k`; `--` ends flags. A value flag always takes the next token, even one starting with dashes (`--args "--thinking high"`). */
 function parseArgv(argv) {
   const pos = [];
   const flags = {};
@@ -793,8 +831,14 @@ function parseArgv(argv) {
     else if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
-      else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[a.slice(2)] = argv[++i];
-      else flags[a.slice(2)] = true;
+      else {
+        const key = a.slice(2);
+        if (VALUE_FLAGS.has(key)) {
+          if (i + 1 >= argv.length || argv[i + 1] === "--") throw new Usage(`--${key} needs a value`);
+          flags[key] = argv[++i];
+        } else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[key] = argv[++i];
+        else flags[key] = true;
+      }
     } else pos.push(a);
   }
   return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
@@ -807,8 +851,8 @@ function main(argv = process.argv.slice(2)) {
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { process.stdout.write(HELP + "\n"); return 0; }
   const fn = COMMANDS[cmd];
   if (!fn) { process.stderr.write(`swarm: unknown command "${cmd}"\n\n${HELP}\n`); return 2; }
-  const { pos, flags, brief } = parseArgv(more);
   try {
+    const { pos, flags, brief } = parseArgv(more);
     const out = fn(pos, flags, brief);
     if (out) process.stdout.write(out + "\n");
     return 0;

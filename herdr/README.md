@@ -184,8 +184,13 @@ Codex's, whose Codex parser is a reduced version of t3code's.
 - Codex: a "Hooks need review" dialog at start is not yet recognized by Herdr as `blocked`
   (the member shows as starting); answer it once in its terminal. Pick a model your Codex account
   allows in the `worker` role, or the worker errors on its first turn. Herdr lacks status for goose.
-- Installed-harness detection uses the PATH Herdr's app sees, which can be narrower than your
-  shell's (a harness installed under `~/.opencode/bin` may show as "not installed" but still run).
+- "Not installed" in the Config tab is advisory: it checks the PATH Herdr's app sees, which can be
+  narrower than your shell's. A launch is attempted anyway and herdr-core resolves the binary in
+  its own environment; a missing one fails there with hc's message.
+- The coordinator's allowlist lets it run `swarm add` and `swarm config set` without a prompt, so
+  it can change role config. Anything that turns an agent's permission prompts off
+  (`bypassPermissions`, `--dangerously-skip-permissions`, Codex `danger-full-access`, `--yolo`,
+  `--auto`) is refused in role args and launch flags unless you set `SWARM_ALLOW_BYPASS=1`.
 
 - Workers start as `claude [--permission-mode <m>] --allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"`,
   so they can read and post without prompts; starting, retiring or ending stays a prompt, and

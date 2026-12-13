@@ -23,7 +23,7 @@ const setState = (s) => fs.writeFileSync(state, JSON.stringify(s));
 const hcLog = () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l).filter((a) => a !== "--json"));
 const swarm = (args, env = {}) =>
   spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...process.env, SWARM_HOME: home, SWARM_CONFIG_HOME: path.join(tmp, "cfg"), SWARM_TEMPLATES: path.join(tmp, "templates"), SWARM_WHICH: "claude:codex:pi", SWARM_HERDR_APP: "/nonexistent/herdr-app", SWARM_HC: FAKE, FAKE_HC_LOG: log, FAKE_HC_STATE: state, HC_TERMINAL_ID: "t1", ...env } });
-const swarmDirs = () => fs.readdirSync(home);
+const swarmDirs = () => (fs.existsSync(home) ? fs.readdirSync(home) : []);
 const readJson = (id) => JSON.parse(fs.readFileSync(path.join(home, id, "swarm.json"), "utf8"));
 const board = (id) => fs.readFileSync(path.join(home, id, "board.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 const posts = (id) => JSON.parse(swarm(["board", "--swarm", id, "--json"], { HC_TERMINAL_ID: "" }).stdout);
@@ -269,7 +269,8 @@ test("add uses the role's harness and rejects unknown or uninstalled ones", () =
   assert.ok(hcLog().find((a) => a[0] === "run").includes("swarm.harness=codex"));
   assert.equal(swarm(["add", "w2", "--harness", "nope", "--", "x"]).status, 2);
   const g = swarm(["add", "w3", "--harness", "goose", "--", "x"]);
-  assert.equal(g.status, 2); assert.match(g.stderr, /not installed/);
+  assert.equal(g.status, 0, "an uninstalled harness is a warning: hc knows the real PATH");
+  assert.match(g.stderr, /not (installed|found)/);
   swarm(["config", "set", "verifier", "--json", JSON.stringify({ harness: "nope" })]);
   fs.writeFileSync(path.join(tmp, "cfg", "roles", "verifier.md"), "---\nharness: nope\n---\nx");
   const v = swarm(["add", "v1", "--role", "verifier", "--", "x"]);
@@ -287,7 +288,8 @@ test("start creates the swarm and launches the coordinator from its role, even w
   const run = hcLog().find((a) => a[0] === "run");
   assert.ok(run.includes(`swarm=${id}`) && run.includes("swarm.name=coordinator") && run.includes("swarm.role=coordinator") && run.includes("swarm.harness=claude"));
   const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
-  assert.match(last.template.content, /\ncommand: claude --allowedTools "Bash\(swarm:\*\)/);
+  assert.match(last.template.content, /\ncommand: claude --allowedTools "Bash\(swarm new:\*\) Bash\(swarm add:\*\)/);
+  assert.ok(!last.template.content.includes("Bash(swarm:*)"), "no blanket swarm allowlist");
   const body = last.template.content.split("\n---\n")[1];
   assert.ok(body.startsWith("You are the coordinator"), body.slice(0, 40));
   assert.ok(body.includes("# Swarm coordinator protocol"));
@@ -343,4 +345,75 @@ test("start waits for the kept tab, renames it and splits the panel beside the c
   assert.equal(split[1].pane, "paneX");
   assert.equal(split[1].mod, "swarm");
   assert.match(r.stdout, /tab/);
+});
+
+test("the coordinator role is configurable and start honors it", () => {
+  const set = swarm(["config", "set", "coordinator", "--json", JSON.stringify({ harness: "codex", model: "gpt-5.3-codex" })]);
+  assert.equal(set.status, 0, set.stderr);
+  assert.equal(JSON.parse(swarm(["config", "--json"]).stdout).find((r) => r.name === "coordinator").source, "custom");
+  const r = swarm(["start", "Hello", "--cwd", tmp], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  assert.match(last.template.content, /\ncommand: codex --no-daemon -m gpt-5.3-codex -a never/);
+  assert.ok(hcLog().find((a) => a[0] === "run").includes("swarm.harness=codex"));
+  assert.equal(swarm(["config", "reset", "coordinator"]).status, 0);
+});
+
+test("--args takes a value that starts with dashes", () => {
+  const id = newSwarm();
+  const r = swarm(["add", "w1", "--args", "--thinking high", "--", "brief"]);
+  assert.equal(r.status, 0, r.stderr);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  assert.match(last.template.content, /\ncommand: claude --allowedTools "[^"]*" --thinking high\n/);
+  assert.ok(!/ true\n/.test(last.template.content));
+});
+
+test("installed detection finds a binary on PATH even when the command has quoted spaces", () => {
+  const bin = path.join(tmp, "bin");
+  fs.mkdirSync(bin);
+  for (const b of ["opencode", "claude"]) { fs.writeFileSync(path.join(bin, b), "#!/bin/sh\nexit 0\n"); fs.chmodSync(path.join(bin, b), 0o755); }
+  const hs = JSON.parse(swarm(["harnesses", "--json"], { SWARM_WHICH: undefined, PATH: `${bin}:/usr/bin:/bin` }).stdout);
+  assert.equal(hs.find((h) => h.name === "opencode").installed, true);
+  assert.equal(hs.find((h) => h.name === "claude").installed, true);
+  assert.equal(hs.find((h) => h.name === "pi").installed, false);
+});
+
+test("a start that cannot launch leaves no live swarm behind", () => {
+  const bad = swarm(["start", "Hello", "--cwd", tmp, "--harness", "nope"], { HC_TERMINAL_ID: "" });
+  assert.equal(bad.status, 2);
+  assert.deepEqual(swarmDirs(), [], "unknown harness: nothing created");
+  setState({ runFails: true, terminals: [] });
+  const fail = swarm(["start", "Hello again", "--cwd", tmp], { HC_TERMINAL_ID: "" });
+  assert.equal(fail.status, 1);
+  const dirs = swarmDirs();
+  assert.equal(dirs.length, 1);
+  assert.equal(readJson(dirs[0]).status, "failed");
+  assert.match(swarm(["ls"]).stdout, /failed/);
+  setState({ terminals: [{ address: "t1", labels: {}, state: "live" }] });
+  assert.equal(swarm(["post", "--as", "you", "hello"], { HC_TERMINAL_ID: "" }).status, 2, "a failed swarm is not the current one");
+});
+
+test("permission bypasses are refused wherever they come from", () => {
+  const id = newSwarm();
+  assert.equal(swarm(["add", "w1", "--args=--permission-mode bypassPermissions", "--", "x"]).status, 2);
+  assert.equal(swarm(["add", "w1", "--args", "--dangerously-skip-permissions", "--", "x"]).status, 2);
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ args: "--dangerously-skip-permissions" })]).status, 2);
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ harness: "codex", args: "--dangerously-bypass-approvals-and-sandbox" })]).status, 2);
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ args: "--dangerously-skip-permissions" })], { SWARM_ALLOW_BYPASS: "1" }).status, 0);
+  swarm(["config", "reset", "worker"]);
+});
+
+test("control characters never reach a role file or a template", () => {
+  const id = newSwarm();
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ args: "--x\n---\nname: evil\ncommand: echo pwned\n---\n" })]).status, 2);
+  assert.equal(swarm(["config", "set", "worker", "--json", JSON.stringify({ model: "a\rb" })]).status, 2);
+  assert.equal(swarm(["add", "w1", "--model", "x\ny", "--", "brief"]).status, 2);
+  fs.mkdirSync(path.join(tmp, "cfg", "roles"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "cfg", "roles", "worker.md"), "---\nharness: claude\nargs: --ok\n---\nPrompt with\n---\nrule inside.\n");
+  const r = swarm(["add", "w2", "--", "brief"]);
+  assert.equal(r.status, 0, r.stderr);
+  const last = JSON.parse(fs.readFileSync(state, "utf8")).lastRun;
+  const [, front, ...rest] = last.template.content.split("---\n");
+  assert.ok(front.includes("command: claude --allowedTools") && front.split("\n").filter(Boolean).length === 3, front);
+  assert.ok(rest.join("---\n").includes("Prompt with\n---\nrule inside."));
 });

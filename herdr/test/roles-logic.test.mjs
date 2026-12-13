@@ -46,8 +46,15 @@ test("launchCommand per harness", () => {
   assert.ok(oc.includes('"hc *":"allow"') && oc.endsWith("opencode -m openai/gpt-5"), oc);
 });
 
-test("validRole", () => {
+test("validRole accepts coordinator (roles are not member names)", () => {
   assert.equal(validRole("reviewer"), true);
+  assert.equal(validRole("coordinator"), true);
   assert.equal(validRole("Reviewer"), false);
-  assert.equal(validRole("all"), false);
+  assert.equal(validRole("with space"), false);
+});
+
+test("codex coordinator may write templates; opencode has an explicit binary", () => {
+  const c = launchCommand(BUILTIN_HARNESSES.codex, { model: null, kind: "coordinator", home: "/h" });
+  assert.ok(c.includes('"/h/.herdr","/h/.config/herdr-core"'), c);
+  assert.equal(BUILTIN_HARNESSES.opencode.binary, "opencode");
 });

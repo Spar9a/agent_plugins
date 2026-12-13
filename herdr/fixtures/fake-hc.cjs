@@ -28,6 +28,7 @@ switch (cmd) {
     out({ sent: true }); break;
   }
   case "run": {
+    if (state.runFails) { process.stderr.write("spawn failed\n"); process.exit(1); }
     const labels = {}; let name = null, cwd = null;
     for (let i = 0; i < plain.length; i++) {
       if (plain[i] === "--label") { const [k, v] = plain[++i].split(/=(.*)/s); labels[k] = v; }
