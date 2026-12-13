@@ -503,7 +503,7 @@ function rosterNames(roster) {
 }
 
 /** Writes a per-launch herdr-core template and starts the member through it. */
-function launchMember({ id, title, name, role, kind, harnessName, model, args, cwd, task, labels }) {
+function launchMember({ id, title, name, role, kind, harnessName, model, args, cwd, task, labels, branch = null }) {
   const harnesses = loadHarnesses();
   const h = harnesses[harnessName];
   if (!h) throw new Usage(`role "${role}" names an unknown harness "${harnessName}" (known: ${Object.keys(harnesses).join(", ")}); fix it with swarm config set ${role} --json '{"harness":"claude"}', or recreate it in the Harnesses tab`);
@@ -520,7 +520,8 @@ function launchMember({ id, title, name, role, kind, harnessName, model, args, c
   assertNoBypass(command, `the ${role} launch command`);
   assertOneLine(command, "the launch command");
   const tname = `swarm-${name}-${process.pid}`;
-  const body = `${prompt}\n\n${protocolText(kind, { name, title, id })}`;
+  const gitMeta = meta.git ?? null;
+  const body = `${prompt}\n\n${protocolText(kind, { name, title, id, branch, integration: gitMeta?.worktrees ? gitMeta.integration : null, base: gitMeta?.base ?? null })}`;
   fs.mkdirSync(templatesDir(), { recursive: true });
   const tfile = path.join(templatesDir(), `${tname}.md`);
   fs.writeFileSync(tfile, `---\nname: ${tname}\ndescription: swarm ${id} ${role} @${name}\ncommand: ${command}\n---\n${body}`);
@@ -554,6 +555,47 @@ function createSwarm(title, cwd, coordinator) {
     if (!r.ok) process.stderr.write(`swarm: could not label ${coordinator} as coordinator: ${r.err.trim()}\n`);
   }
   return meta;
+}
+
+// ---------------------------------------------------------------- git: integration branch and worktrees
+
+class GitError extends Error { constructor(msg) { super(msg); this.exit = 1; } }
+
+/** Runs git in cwd; { ok, out, err }. Never throws (missing git is an error result). */
+function git(cwd, args) {
+  const r = spawnSync(process.env.SWARM_GIT || "git", args, { cwd, encoding: "utf8" });
+  if (r.error) return { ok: false, out: "", err: r.error.message };
+  return { ok: r.status === 0, out: r.stdout.replace(/\n$/, ""), err: r.stderr.trim() };
+}
+const gitTop = (cwd) => { const r = fs.existsSync(cwd) ? git(cwd, ["rev-parse", "--show-toplevel"]) : { ok: false }; return r.ok ? r.out : null; };
+const wtDir = (id, name) => path.join(dir(id), "wt", name);
+
+/** Creates the integration branch swarm/<id> from the folder's HEAD, checked out in wt/_integration. */
+function setupGit(id, cwd, { worktrees = true } = {}) {
+  const repo = gitTop(cwd);
+  if (!repo || !worktrees) return { repo, base: null, integration: null, worktrees: false };
+  const base = git(repo, ["branch", "--show-current"]).out || "HEAD";
+  // Member branches are swarm/<id>/<name>, so the integration branch needs a leaf name of its own.
+  const integration = `swarm/${id}/integration`;
+  fs.mkdirSync(path.join(dir(id), "wt"), { recursive: true });
+  const r = git(repo, ["worktree", "add", "-q", "-b", integration, wtDir(id, "_integration"), "HEAD"]);
+  if (!r.ok) throw new GitError(`could not create the integration worktree (${integration}): ${r.err}`);
+  return { repo, base, integration, worktrees: true };
+}
+
+/** The member's worktree on swarm/<id>/<name>, created from the integration tip; reused when it exists. */
+function memberWorktree(id, name) {
+  const g = readMeta(id).git;
+  if (!g?.worktrees) return null;
+  const branch = `swarm/${id}/${name}`;
+  const worktree = wtDir(id, name);
+  if (fs.existsSync(path.join(worktree, ".git"))) return { cwd: worktree, branch, worktree };
+  const exists = git(g.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
+  const r = exists && !fs.existsSync(worktree)
+    ? (readMeta(id).members?.[name]?.branch === branch ? git(g.repo, ["worktree", "add", "-q", worktree, branch]) : { ok: false, err: `branch ${branch} already exists in ${g.repo} (from an earlier attempt?); delete it or pick another member name` })
+    : git(g.repo, ["worktree", "add", "-q", "-b", branch, worktree, g.integration]);
+  if (!r.ok) throw new Usage(`could not create the worktree for @${name}: ${r.err}`);
+  return { cwd: worktree, branch, worktree };
 }
 
 // ---------------------------------------------------------------- protocol text
@@ -628,7 +670,10 @@ function cmdNew(pos, flags) {
   const title = pos.join(" ").trim();
   if (!title) throw new Usage("usage: swarm new \"<title>\" [--cwd DIR]");
   const me = myTerminal();
-  const { id } = createSwarm(title, flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd(), me);
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  const { id } = createSwarm(title, cwd, me);
+  const g = setupGit(id, cwd, { worktrees: !flags["no-worktrees"] });
+  updateMeta(id, (m) => { m.git = g; });
   if (!me) process.stderr.write("swarm: not inside an hc terminal (HC_TERMINAL_ID unset): no coordinator labeled; `swarm start` launches one\n");
   systemPost(id, `Swarm "${title}" started by @coordinator${me ? ` (${me})` : ""}.`);
   return `${id}\nBoard: ${boardPath(id)}\nOpen the panel in Herdr: swarm open\nAdd workers: swarm add <name> --role worker -- "<brief>"`;
@@ -656,11 +701,12 @@ function cmdAdd(pos, flags, brief) {
     assertOneLine(perm, "permission-mode");
     args = `${args} --permission-mode ${perm}`.trim();
   }
-  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : meta.cwd;
-  const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
-  const task = `You are @${name} in swarm "${meta.title}" (${id}).\n\n## Your brief\n\n${brief}`;
-  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role, kind: "worker", harnessName, model, args, cwd, task, labels });
-  updateMeta(id, (m) => { m.members = m.members ?? {}; m.members[name] = { role, harness: harnessName, model, args, brief, cwd, reports_to: def.reports_to || "coordinator", address, started: Date.now() }; });
+  const tree = flags.cwd ? null : memberWorktree(id, name);
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : tree?.cwd ?? meta.cwd;
+  const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : []), ...(tree ? [`swarm.branch=${tree.branch}`] : [])];
+  const task = `You are @${name} in swarm "${meta.title}" (${id}).${tree ? `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${brief}`;
+  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role, kind: "worker", harnessName, model, args, cwd, task, labels, branch: tree?.branch ?? null });
+  updateMeta(id, (m) => { m.members = m.members ?? {}; m.members[name] = { role, harness: harnessName, model, args, brief, cwd, reports_to: def.reports_to || "coordinator", address, started: Date.now(), ...(tree ? { worktree: tree.worktree, branch: tree.branch } : {}) }; });
   if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}, resolve it, then swarm redeliver\n`);
   post(id, { from: selfName(id, flags), text: brief, kind: "assign", to: [name], delivered: sent === false ? [] : [name], undelivered: sent === false ? [name] : [], skipDelivery: true });
   return `@${name} started as ${address} (${role}, ${harnessName}${model ? `, ${model}` : ""})`;
@@ -689,7 +735,11 @@ function cmdStart(pos, flags) {
   const roster = checkRoster(flags.roster ? parseRosterArg(flags.roster) : templateName ? templates[templateName].roster : [], roles);
   const meta = createSwarm(title, cwd, null);
   const id = meta.id;
-  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.coordinator_launched = true; if (override) m.harness_override = override; });
+  let g;
+  try { g = setupGit(id, cwd, { worktrees: !flags["no-worktrees"] }); }
+  catch (e) { const m = readMeta(id); m.status = "failed"; m.error = e.message; writeMeta(id, m); throw e; }
+  updateMeta(id, (m) => { m.objective = task; m.template = templateName; m.roster = roster; m.coordinator_launched = true; m.git = g; if (override) m.harness_override = override; });
+  const coordinatorCwd = g.worktrees ? wtDir(id, "_integration") : cwd;
   systemPost(id, `Swarm "${title}" started by swarm start; coordinator launching (${harnessName}).`);
   const labels = [`swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator", `swarm.harness=${harnessName}`, ...(model ? [`swarm.model=${model}`] : [])];
   const names = rosterNames(roster);
@@ -699,7 +749,7 @@ function cmdStart(pos, flags) {
   const first = `Swarm "${title}" (${id}) already exists and you are its @coordinator: do not run swarm new, and the person already sees the board, so do not run swarm open. The person's task follows.\n\n## Task\n\n${task}${rosterText}`;
   let launched;
   try {
-    launched = launchMember({ id, title, name: "coordinator", role: "coordinator", kind: "coordinator", harnessName, model, args, cwd, task: first, labels });
+    launched = launchMember({ id, title, name: "coordinator", role: "coordinator", kind: "coordinator", harnessName, model, args, cwd: coordinatorCwd, task: first, labels });
   } catch (e) {
     const m = readMeta(id); m.status = "failed"; m.error = e.message; writeMeta(id, m);
     systemPost(id, `Coordinator launch failed: ${e.message}`);
@@ -809,9 +859,10 @@ function cmdRestart(pos, flags) {
   if (!rec) throw new Usage(`no record of @${name} in this swarm (started before restart existed?); use swarm add`);
   const current = liveMembers(id).find((m) => m.name === name);
   if (current) endMember(current);
-  const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${rec.role}`, `swarm.harness=${rec.harness}`, ...(rec.model ? [`swarm.model=${rec.model}`] : [])];
-  const task = `You are @${name} in swarm "${meta.title}" (${id}). You were restarted; your earlier work may be partly done, check before redoing it.\n\n## Your brief\n\n${rec.brief}`;
-  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role: rec.role, kind: rec.role === "coordinator" ? "coordinator" : "worker", harnessName: rec.harness, model: rec.model, args: rec.args, cwd: rec.cwd, task, labels });
+  const tree = rec.worktree ? memberWorktree(id, name) : null;
+  const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${rec.role}`, `swarm.harness=${rec.harness}`, ...(rec.model ? [`swarm.model=${rec.model}`] : []), ...(tree ? [`swarm.branch=${tree.branch}`] : [])];
+  const task = `You are @${name} in swarm "${meta.title}" (${id}). You were restarted; your earlier work may be partly done, check before redoing it.${tree ? `\nYou work in your own git worktree ${tree.cwd} on branch ${tree.branch}; commit there as you go.` : ""}\n\n## Your brief\n\n${rec.brief}`;
+  const { address, sent, reason } = launchMember({ id, title: meta.title, name, role: rec.role, kind: rec.role === "coordinator" ? "coordinator" : "worker", harnessName: rec.harness, model: rec.model, args: rec.args, cwd: tree?.cwd ?? rec.cwd, task, labels, branch: tree?.branch ?? null });
   updateMeta(id, (m) => { m.members[name] = { ...rec, address, started: Date.now(), restarts: (rec.restarts ?? 0) + 1 }; });
   if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${reason ?? "unknown reason"}); hc read ${address}\n`);
   systemPost(id, `@${name} restarted by @${safeSelf(id, flags)} (${address}).`);
