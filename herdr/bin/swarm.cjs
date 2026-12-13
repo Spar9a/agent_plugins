@@ -176,7 +176,10 @@ const deliveryText = (name, seq, from, text) => `@${name} board #${seq} from @${
 /** Appends a post, delivering it to its recipients first. Returns the written post. */
 function post(id, { from, text, kind, to, deliverTo, skipDelivery = false }) {
   const members = liveMembers(id);
-  const recipientsOf = to ?? mentions(text);
+  const k = kind ?? kindOf(text);
+  let recipientsOf = to ?? mentions(text);
+  // A report nobody is addressed to is for the coordinator.
+  if (!recipientsOf.length && (k === "done" || k === "blocked" || k === "question") && from !== "coordinator") recipientsOf = ["coordinator"];
   const seq = readBoard(id).posts.length + 1;
   const delivered = [];
   const undelivered = [];
@@ -189,7 +192,7 @@ function post(id, { from, text, kind, to, deliverTo, skipDelivery = false }) {
       (sent.ok ? delivered : undelivered).push(m.name);
     }
   }
-  const p = { seq, at: Date.now(), from, to: recipientsOf, kind: kind ?? kindOf(text), text, delivered: deliverTo ?? delivered, undelivered };
+  const p = { seq, at: Date.now(), from, to: recipientsOf, kind: k, text, delivered: deliverTo ?? delivered, undelivered };
   fs.appendFileSync(boardPath(id), JSON.stringify(p) + "\n");
   return { post: p, skip };
 }

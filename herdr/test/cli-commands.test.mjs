@@ -118,3 +118,21 @@ test("done marks the swarm and ls lists it", () => {
   assert.equal(readJson(id).status, "done");
   assert.match(swarm(["ls"]).stdout, new RegExp(`${id}.*done`));
 });
+
+test("a report without a mention goes to the coordinator", () => {
+  const id = newSwarm();
+  setState({ terminals: [
+    { address: "t1", labels: { swarm: id, "swarm.name": "coordinator", "swarm.role": "coordinator" }, state: "live", status: { state: "working" } },
+    { address: "t2", name: "parser", labels: { swarm: id, "swarm.name": "parser", "swarm.role": "worker" }, state: "live", status: { state: "idle" } },
+  ] });
+  for (const text of ["DONE parsing works", "BLOCKED need the schema", "QUESTION which format?"]) {
+    const r = swarm(["post", "--as", "parser", text]);
+    assert.equal(r.status, 0, r.stderr);
+    const p = board(id).at(-1);
+    assert.deepEqual(p.to, ["coordinator"], text);
+    assert.deepEqual(p.delivered, ["coordinator"], text);
+  }
+  const note = swarm(["post", "--as", "parser", "just a note"]);
+  assert.equal(note.status, 0);
+  assert.deepEqual(board(id).at(-1).to, []);
+});
