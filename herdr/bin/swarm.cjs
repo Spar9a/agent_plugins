@@ -194,6 +194,115 @@ const ROLE_DEFAULTS = { count: 1, reports_to: "coordinator", auto_approve_edits:
 const asBool = (v, d = false) => (v == null || v === "" ? d : v === true || String(v).toLowerCase() === "true");
 const asCount = (v, d = 1) => (v == null || v === "" ? d : Number(v));
 
+// ---------------------------------------------------------------- plans: members and typed edges (pure)
+
+const EDGE_KINDS = ["reports", "verifies", "merges"];
+
+/** A plan from a role=count roster: <role>-n names, every member reports to the coordinator,
+ *  every worker-like member (not verifier/integrator/monitor) verified by each verifier and merged by each integrator. */
+function planFromRoster(roster) {
+  const members = rosterNames(roster ?? []).map(({ name, role }) => ({ name, role, harness: "", model: "", goal: "" }));
+  const edges = [];
+  const verifiers = members.filter((m) => m.role === "verifier").map((m) => m.name);
+  const integrators = members.filter((m) => m.role === "integrator").map((m) => m.name);
+  for (const m of members) {
+    edges.push({ from: m.name, to: "coordinator", kind: "reports" });
+    if (["verifier", "integrator", "monitor"].includes(m.role)) continue;
+    for (const v of verifiers) edges.push({ from: m.name, to: v, kind: "verifies" });
+    for (const i of integrators) edges.push({ from: m.name, to: i, kind: "merges" });
+  }
+  return { members, edges };
+}
+
+/** Role counts from a plan, in first-seen role order. */
+function rosterFromPlan(plan) {
+  const out = [];
+  for (const m of plan?.members ?? []) { const r = out.find((x) => x.role === m.role); if (r) r.count++; else out.push({ role: m.role, count: 1 }); }
+  return out;
+}
+
+/** Validates and fills a plan; throws Usage listing every problem. */
+function normalizePlan(plan, roles) {
+  const errs = [];
+  const members = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(plan?.members) ? plan.members : []) {
+    const name = String(raw?.name ?? "").trim();
+    const role = String(raw?.role ?? "worker").trim();
+    if (!validName(name)) errs.push(name === "coordinator" || ["all", "you"].includes(name) ? `"${name}" cannot be a member name (the coordinator is always there)` : `invalid name "${name}"`);
+    else if (roles && roles[name]) errs.push(`"${name}" is a role name; members are named like ${name}-1`);
+    else if (seen.has(name)) errs.push(`duplicate member "${name}"`);
+    seen.add(name);
+    if (roles && !roles[role]) errs.push(`unknown role "${role}" for ${name || "a member"}`);
+    if (role === "coordinator") errs.push(`${name}: the coordinator is not a plan member`);
+    members.push({ name, role, harness: String(raw?.harness ?? ""), model: String(raw?.model ?? ""), goal: String(raw?.goal ?? "") });
+  }
+  const names = new Set(members.map((m) => m.name));
+  const edges = [];
+  const reportsOf = new Map();
+  for (const raw of Array.isArray(plan?.edges) ? plan.edges : []) {
+    const e = { from: String(raw?.from ?? ""), to: String(raw?.to ?? ""), kind: String(raw?.kind ?? "") };
+    if (!EDGE_KINDS.includes(e.kind)) { errs.push(`edge ${e.from} → ${e.to}: kind must be ${EDGE_KINDS.join(", ")} (got "${e.kind}")`); continue; }
+    if (!names.has(e.from)) { errs.push(`edge from unknown member "${e.from}"`); continue; }
+    if (e.to !== "coordinator" && !names.has(e.to)) { errs.push(`edge ${e.from} → unknown member "${e.to}"`); continue; }
+    if (e.from === e.to) { errs.push(`${e.from} cannot connect to itself`); continue; }
+    if (e.kind === "reports") { if (reportsOf.has(e.from)) { errs.push(`${e.from} has more than one reports edge; exactly one reports target per member`); continue; } reportsOf.set(e.from, e.to); }
+    if (!edges.some((x) => x.from === e.from && x.to === e.to && x.kind === e.kind)) edges.push(e);
+  }
+  for (const m of members) if (!reportsOf.has(m.name)) { reportsOf.set(m.name, "coordinator"); edges.push({ from: m.name, to: "coordinator", kind: "reports" }); }
+  for (const start of reportsOf.keys()) {
+    let cur = start; const path = [start];
+    for (let i = 0; i < reportsOf.size + 1 && cur !== "coordinator"; i++) { cur = reportsOf.get(cur) ?? "coordinator"; if (cur === start) { errs.push(`reports cycle: ${[...path, start].join(" → ")}`); break; } path.push(cur); }
+  }
+  if (errs.length) throw new Usage(`plan is not valid:\n  ${[...new Set(errs)].join("\n  ")}`);
+  const order = { reports: 0, verifies: 1, merges: 2 };
+  edges.sort((a, b) => members.findIndex((m) => m.name === a.from) - members.findIndex((m) => m.name === b.from) || order[a.kind] - order[b.kind]);
+  return { members, edges };
+}
+
+/** Where an unaddressed report goes: DONE → reports target, then verifiers, then mergers; BLOCKED/QUESTION → reports target.
+ *  `members` is {name: {reports_to, edges: [{to, kind}]}} (the registry shape). */
+function routeFor(members, from, kind) {
+  if (from === "coordinator") return [];
+  const rec = members?.[from];
+  const reportsTo = rec?.reports_to || "coordinator";
+  if (kind !== "done") return [reportsTo];
+  const out = [reportsTo];
+  for (const k of ["verifies", "merges"]) for (const e of rec?.edges ?? []) if (e.kind === k && !out.includes(e.to)) out.push(e.to);
+  return out;
+}
+
+/** The registry-shaped connections of one planned member. */
+function planConnections(plan, name) {
+  const mine = (plan?.edges ?? []).filter((e) => e.from === name);
+  return { reports_to: mine.find((e) => e.kind === "reports")?.to ?? "coordinator", edges: mine.filter((e) => e.kind !== "reports").map((e) => ({ to: e.to, kind: e.kind })) };
+}
+
+/** One sentence per member: whom it reports to and who hears its DONE (or whose DONE it hears). */
+function connectionsText(plan, name) {
+  const c = planConnections(plan, name);
+  const parts = [`You report to @${c.reports_to}.`];
+  const words = { verifies: "verifies your work", merges: "merges your branch" };
+  const hear = c.edges.map((e) => `@${e.to} (${words[e.kind]})`);
+  if (hear.length) parts.push(`Your DONE also reaches ${hear.length === 1 ? hear[0] : hear.slice(0, -1).join(", ") + " and " + hear[hear.length - 1]}.`);
+  const verifying = (plan?.edges ?? []).filter((e) => e.to === name && e.kind === "verifies").map((e) => `@${e.from}`);
+  const merging = (plan?.edges ?? []).filter((e) => e.to === name && e.kind === "merges").map((e) => `@${e.from}`);
+  if (verifying.length) parts.push(`You verify ${verifying.join(", ")}'s work: their DONE posts reach you.`);
+  if (merging.length) parts.push(`You merge ${merging.join(", ")}'s branch: their DONE posts reach you.`);
+  return parts.join(" ");
+}
+
+/** The Roster section of the coordinator's first message: each member, how to add it, and the connections. */
+function planText(plan) {
+  const lines = (plan?.members ?? []).map((m) => {
+    const bits = [m.role, m.harness ? `on ${m.harness}` : null, m.model ? `model ${m.model}` : null].filter(Boolean).join(m.harness ? " " : " ").replace(/ model/, ", model");
+    return `- @${m.name}: \`swarm add ${m.name} -- "<brief>"\` (${bits}${m.goal ? `; goal: ${m.goal}` : ""})`;
+  });
+  const rel = (plan?.edges ?? []).filter((e) => e.kind !== "reports").map((e) => `@${e.to} ${e.kind} @${e.from}`);
+  const reports = (plan?.edges ?? []).filter((e) => e.kind === "reports" && e.to !== "coordinator").map((e) => `@${e.from} reports to @${e.to}`);
+  return [...lines, ...(rel.length || reports.length ? ["", `Connections (their DONE/BLOCKED posts are routed along them): ${[...reports, ...rel].join("; ")}.`] : [])].join("\n");
+}
+
 /** Built-ins with user overrides merged field by field; unknown harnesses are added whole. */
 function mergeHarnesses(builtins, overrides) {
   const out = {};
@@ -1468,5 +1577,5 @@ function main(argv = process.argv.slice(2)) {
   }
 }
 
-module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState, protocolText, parseArgv, main, parseRoleFile, serializeRoleFile, BUILTIN_ROLES, BUILTIN_HARNESSES, mergeHarnesses, launchCommand, validRole };
+module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState, protocolText, parseArgv, main, parseRoleFile, serializeRoleFile, BUILTIN_ROLES, BUILTIN_HARNESSES, mergeHarnesses, launchCommand, validRole, EDGE_KINDS, normalizePlan, planFromRoster, rosterFromPlan, routeFor, planConnections, connectionsText, planText };
 if (require.main === module) process.exitCode = main();
