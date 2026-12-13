@@ -8,7 +8,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { terminals, panes, focused, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
-import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent, harnessChips } from "./logic.js";
+import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent, harnessChips, branchLine, mergeable, branchColor } from "./logic.js";
 
 const WIDE = 800; // px: a tab's width, where the board and the members column sit side by side
 const SIDE = 380; // px: the members column
@@ -70,6 +70,7 @@ export default class Swarm extends View {
       template: "feature-team",
       roster: null,
       harnessAll: null,
+      worktrees: true,
       ownTab: true,
       starting: false,
     };
@@ -118,9 +119,22 @@ export default class Swarm extends View {
     const before = this.board.posts.length;
     const txt = this.current ? await readTextFile(`${this.root}/${this.current}/board.jsonl`) : null;
     this.board = parseBoard(txt ?? "");
+    await this.loadBranches();
     if (this.seenAtOpen === null) this.seenAtOpen = this.seen();
     if (this.board.posts.length !== before && this.follow) this.toEnd();
   }
+
+  /** Branch state per member (and the integration branch) for swarms with worktrees. */
+  async loadBranches() {
+    const meta = this.meta();
+    if (!meta?.git?.worktrees) { this.branches = null; return; }
+    try {
+      const r = await this.cli(["branches", "--swarm", meta.id, "--json"]);
+      this.branches = r.code === 0 ? JSON.parse(r.stdout) : null;
+    } catch { this.branches = null; }
+  }
+
+  branchOf(name) { return this.branches?.members?.find((b) => b.name === name) ?? null; }
 
   async loadConfig() {
     try {
@@ -212,7 +226,7 @@ export default class Swarm extends View {
     const roster = rows ? rosterArg(rows) : "";
     // An emptied roster means "coordinator alone": the solo template says so without a roster flag.
     const shape = rows && !roster ? ["--template", "solo"] : [...(this.form.template ? ["--template", this.form.template] : []), ...(roster ? ["--roster", roster] : [])];
-    const args = ["start", task, "--cwd", folder, ...shape, ...(this.form.harnessAll ? ["--harness-all", this.form.harnessAll] : []), ...(this.form.ownTab ? [] : ["--no-tab"])];
+    const args = ["start", task, "--cwd", folder, ...shape, ...(this.form.harnessAll ? ["--harness-all", this.form.harnessAll] : []), ...(this.form.worktrees ? [] : ["--no-worktrees"]), ...(this.form.ownTab ? [] : ["--no-tab"])];
     this.form.starting = true;
     cx.spawn(async (cx) => {
       try {
@@ -420,6 +434,7 @@ export default class Swarm extends View {
     const actions = h_flex().pt(6).gap(6).flex_wrap()
       .child(this.button(t, `open-${m.name}`, "Open pane", "plain", (_e, cx) => { this.open(m); cx.notify(); }, true))
       .child(this.button(t, `msg-${m.name}`, "Message", "plain", (_e, cx) => { this.input.set_value(`@${m.name} `); this.mainView = "board"; this.tab = "board"; cx.timer.after(50, () => this.input.focus()); cx.notify(); }, true))
+      .when(active && mergeable(this.branchOf(m.name)), (el) => el.child(this.button(t, `merge-${m.name}`, "Merge", "accent", (_e, cx) => this.act(cx, ["merge", "--swarm", meta.id, m.name, "--as", "you"], { title: `Merge @${m.name}` }), true)))
       .when(active && m.live && m.role !== "coordinator", (el) => el.child(this.button(t, `restart-${m.name}`, "Restart", "plain", (_e, cx) => this.act(cx, ["restart", "--swarm", meta.id, m.name], { title: `@${m.name}` }), true)))
       .when(active && m.live && m.role !== "coordinator", (el) => el.child(this.button(t, `rm-${m.name}`, this.confirm === `rm-${m.name}` ? "Confirm remove" : "Remove", "danger", (_e, cx) => {
         if (this.confirm !== `rm-${m.name}`) { this.confirm = `rm-${m.name}`; cx.notify(); return; }
@@ -439,6 +454,7 @@ export default class Swarm extends View {
         .when(m.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
         .child(div().text_size(11).text_color(color).child(word)))
       .child(div().pl(14).text_size(11.5).text_color(t.dim).truncate().child([m.task || (m.live ? null : `retired${m.reason ? `: ${m.reason}` : ""}`), "—"].filter(Boolean).join(" · ")))
+      .when(Boolean(branchLine(this.branchOf(m.name))), (el) => el.child(div().pl(14).text_size(11).text_color(t[branchColor(this.branchOf(m.name))]).truncate().child(branchLine(this.branchOf(m.name)))))
       .when(on, (el) => el.child(actions));
   }
 
@@ -462,7 +478,28 @@ export default class Swarm extends View {
     }
     return v_flex().id("members").flex_1().min_h(0).pb(6).overflow_y_scrollbar()
       .when(liveMembers.length === 0 && !groups.retired.length, (el) => el.child(div().p(16).text_size(12).text_color(t.dim).child("No members yet. The coordinator adds them, or use + Add member.")))
-      .children(rows);
+      .children(rows)
+      .when(Boolean(this.branches?.integration), (el) => el.child(this.integrationBox(t, meta)));
+  }
+
+  /** The integration branch: how far ahead of the base, the PR once opened, Open all panes, Finish → PR. */
+  integrationBox(t, meta) {
+    const i = this.branches.integration;
+    const active = ACTIVE.has(meta.status);
+    const unmerged = (this.branches.members ?? []).filter(mergeable).length;
+    return v_flex().mx(6).mt(10).px(10).py(8).gap(6).rounded(8).border_1().border_color(t.border).flex_none()
+      .child(h_flex().gap(6).items_center()
+        .child(div().text_size(11).font_medium().text_color(t.dim).child("Integration"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(`${i.branch.split("/").pop()} · ${i.ahead_of_base} commit${i.ahead_of_base === 1 ? "" : "s"} ahead of ${i.base ?? "base"}${i.dirty ? " · uncommitted" : ""}`)))
+      .when(Boolean(i.pr), (el) => el.child(div().id("pr-link").text_size(11.5).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click(() => { exec("open", [i.pr]).catch(() => {}); }).child(`PR ${i.pr}`)))
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(this.button(t, "open-all", "Open all panes", "plain", (_e, cx) => this.act(cx, ["open-all", "--swarm", meta.id], { title: "Open all panes" }), true))
+        .when(active, (el) => el.child(this.button(t, "finish", this.confirm === "finish" ? (unmerged ? `Confirm: PR without ${unmerged} unmerged` : "Confirm: push and open PR") : "Finish → PR", unmerged ? "plain" : "accent", (_e, cx) => {
+          if (this.confirm !== "finish") { this.confirm = "finish"; cx.notify(); return; }
+          this.confirm = null;
+          this.act(cx, ["finish", "--swarm", meta.id, "--as", "you", ...(unmerged ? ["--force"] : [])], { title: "Swarm finished" });
+        }, true)))
+        .when(unmerged > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`${unmerged} branch${unmerged === 1 ? "" : "es"} not merged`))));
   }
 
   // ---------------------------------------------------------------- swarms
@@ -546,6 +583,7 @@ export default class Swarm extends View {
         .when(!this.config.harnesses.some((h) => h.virtual), (el) => el.child(div().text_size(11).text_color(t.dim).child("no virtual harnesses yet"))), this.manageLink(t, "manage-new")))
       .child(h_flex().gap(16).items_center()
         .child(this.check(t, "own-tab", this.form.ownTab, "open in its own tab", (_e, cx) => { this.form.ownTab = !this.form.ownTab; cx.notify(); }))
+        .child(this.check(t, "worktrees", this.form.worktrees, "git worktree per member", (_e, cx) => { this.form.worktrees = !this.form.worktrees; cx.notify(); }).tooltip("Each member works on its own branch; the swarm ends with a pull request. Ignored outside a git repository."))
         .child(div().flex_1())
         .child(div().text_size(11).text_color(t.dim).child(`${total} member${total === 1 ? "" : "s"}`))
         .child(this.form.starting

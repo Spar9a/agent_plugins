@@ -166,3 +166,17 @@ export function nextCurrent({ current, lastStatus, pinned, swarms }) {
   if (ACTIVE_STATUS.has(lastStatus) && !ACTIVE_STATUS.has(cur.status) && newestActive && newestActive.id !== cur.id) return newestActive.id;
   return cur.id;
 }
+
+/** One line for a member card: "<leaf> ↑a ↓b · merged|not merged[ · uncommitted changes]"; null without a branch. */
+export function branchLine(b) {
+  if (!b || !b.branch) return null;
+  const leaf = b.branch.split("/").pop();
+  if (b.missing) return `${leaf} · branch missing`;
+  return `${leaf} ↑${b.ahead ?? 0} ↓${b.behind ?? 0} · ${b.merged ? "merged" : "not merged"}${b.dirty ? " · uncommitted changes" : ""}`;
+}
+
+/** A Merge action makes sense when the branch has commits the integration branch lacks. */
+export const mergeable = (b) => Boolean(b && !b.missing && (b.ahead ?? 0) > 0 && !b.merged);
+
+/** Theme color key for the branch line. */
+export const branchColor = (b) => (!b ? "dim" : b.dirty ? "blocked" : b.merged ? "done" : "working");

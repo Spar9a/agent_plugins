@@ -161,3 +161,17 @@ test("roleRows: a role on the template default is known; a role on a missing vir
   const rows = roleRows([{ name: "worker", harness: "default" }, { name: "verifier", harness: "claude-kimi" }, { name: "monitor", harness: "claude-qwen" }], [{ name: "claude", installed: true }, { name: "claude-qwen", installed: true, virtual: true }]);
   assert.deepEqual(rows.map((r) => [r.name, r.known, r.installed]), [["worker", true, true], ["verifier", false, false], ["monitor", true, true]]);
 });
+
+import { branchLine, mergeable, branchColor } from "../mods/swarm/logic.js";
+
+test("branchLine and mergeable summarise a member's branch state", () => {
+  assert.equal(branchLine({ branch: "swarm/x/w1", ahead: 2, behind: 1, merged: false, dirty: false }), "w1 ↑2 ↓1 · not merged");
+  assert.equal(branchLine({ branch: "swarm/x/w1", ahead: 0, behind: 0, merged: true, dirty: true }), "w1 ↑0 ↓0 · merged · uncommitted changes");
+  assert.equal(branchLine({ branch: "swarm/x/w1", ahead: 0, behind: 0, merged: true, dirty: false, missing: true }), "w1 · branch missing");
+  assert.equal(branchLine(null), null);
+  assert.equal(mergeable({ ahead: 2, merged: false, missing: false }), true);
+  assert.equal(mergeable({ ahead: 0, merged: true, missing: false }), false);
+  assert.equal(mergeable({ ahead: 1, merged: false, missing: true }), false);
+  assert.equal(mergeable(undefined), false);
+  assert.deepEqual([branchColor({ merged: true, dirty: false }), branchColor({ merged: false, ahead: 1 }), branchColor({ merged: true, dirty: true })], ["done", "working", "blocked"]);
+});
