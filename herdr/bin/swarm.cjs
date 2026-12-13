@@ -222,7 +222,7 @@ function rosterFromPlan(plan) {
 }
 
 /** Validates and fills a plan; throws Usage listing every problem. */
-function normalizePlan(plan, roles) {
+function normalizePlan(plan, roles, harnesses = null) {
   const errs = [];
   const members = [];
   const seen = new Set();
@@ -235,7 +235,9 @@ function normalizePlan(plan, roles) {
     seen.add(name);
     if (roles && !roles[role]) errs.push(`unknown role "${role}" for ${name || "a member"}`);
     if (role === "coordinator") errs.push(`${name}: the coordinator is not a plan member`);
-    members.push({ name, role, harness: String(raw?.harness ?? ""), model: String(raw?.model ?? ""), goal: String(raw?.goal ?? "") });
+    const harness = String(raw?.harness ?? "");
+    if (harness && harnesses && !harnesses[harness] && harness !== "default") errs.push(`${name}: unknown harness "${harness}" (known: ${Object.keys(harnesses).join(", ")})`);
+    members.push({ name, role, harness, model: String(raw?.model ?? ""), goal: String(raw?.goal ?? "") });
   }
   const names = new Set(members.map((m) => m.name));
   const edges = [];
@@ -464,7 +466,15 @@ function post(id, { from, text, kind, to, delivered: preDelivered, undelivered: 
   const k = kind ?? kindOf(text);
   let recipientsOf = to ?? mentions(text);
   // A report nobody is addressed to follows the member's connections: its reports target, and for DONE its verifiers and mergers.
-  if (!recipientsOf.length && (k === "done" || k === "blocked" || k === "question") && from !== "coordinator") recipientsOf = routeFor(readMeta(id).members ?? {}, from, k);
+  if (!recipientsOf.length && (k === "done" || k === "blocked" || k === "question") && from !== "coordinator") {
+    const route = routeFor(readMeta(id).members ?? {}, from, k);
+    // The reports target (first) must be someone live: a role name becomes a live member of that role, anything else the coordinator.
+    if (route.length && route[0] !== "coordinator" && !members.some((m) => m.name === route[0])) {
+      const byRole = members.find((m) => m.role === route[0] && m.name !== from);
+      route[0] = byRole ? byRole.name : "coordinator";
+    }
+    recipientsOf = [...new Set(route)];
+  }
   const p = withLock(id, () => {
     const seq = readBoard(id).posts.reduce((m, x) => Math.max(m, x.seq), 0) + 1;
     const line = { seq, at: Date.now(), from, to: recipientsOf, kind: k, text, delivered: preDelivered ?? [], undelivered: preUndelivered ?? [] };
@@ -1031,8 +1041,8 @@ function cmdStart(pos, flags) {
     const raw = String(flags.plan);
     let parsed;
     try { parsed = JSON.parse(raw.trim().startsWith("{") ? raw : fs.readFileSync(raw, "utf8")); } catch (e) { throw new Usage(`--plan must be JSON or a JSON file: ${e.message}`); }
-    plan = normalizePlan(parsed, roles);
-  } else if (!flags.roster && templateName && templates[templateName].plan) plan = normalizePlan(templates[templateName].plan, roles);
+    plan = normalizePlan(parsed, roles, loadHarnesses());
+  } else if (!flags.roster && templateName && templates[templateName].plan) plan = normalizePlan(templates[templateName].plan, roles, loadHarnesses());
   else plan = planFromRoster(checkRoster(flags.roster ? parseRosterArg(flags.roster) : templateName ? templates[templateName].roster : [], roles));
   const roster = rosterFromPlan(plan);
   const meta = createSwarm(title, cwd, null);
@@ -1276,7 +1286,7 @@ function cmdTemplates(pos, flags) {
     let patch;
     try { patch = JSON.parse(String(flags.json ?? "")); } catch { throw new Usage("usage: swarm templates set <name> --json '{\"description\":\"…\",\"roster\":[{\"role\":\"worker\",\"count\":2}]}'"); }
     // A plan (members + edges) sets the roster; an explicit roster edit drops a stored plan.
-    const plan = patch.plan ? normalizePlan(patch.plan, loadRoles()) : patch.roster ? null : templates[name]?.plan ?? null;
+    const plan = patch.plan ? normalizePlan(patch.plan, loadRoles(), loadHarnesses()) : patch.roster ? null : templates[name]?.plan ?? null;
     const roster = checkRoster(plan ? rosterFromPlan(plan) : patch.roster ?? templates[name]?.roster ?? [], loadRoles());
     const description = String(patch.description ?? templates[name]?.description ?? "");
     assertOneLine(description, "description");
@@ -1565,11 +1575,12 @@ function cmdProtocol(pos, flags) {
 const HELP = `swarm: a coordinator, parallel workers and a live @mention board on herdr-core terminals
 
   swarm new "<title>" [--cwd DIR]                 start a swarm; this terminal becomes @coordinator
-  swarm start "<task>" [--template T | --roster "worker=2,verifier=1"] [--title T] [--cwd DIR] [--harness H] [--harness-all H] [--model M] [--no-tab] [--no-worktrees]
-                                                  start a swarm, launch the coordinator; the roster tells it whom to add
-  swarm templates [set <name> --json '{…}' | rm <name>]   rosters: feature-team, pair, pipeline, solo, yours
-  swarm add <name> [--role ROLE] [--harness H] [--model M] [--args "…"] [--cwd DIR] -- "<brief>"
-                                                  start a member from its role's harness, model and prompt
+  swarm start "<task>" [--template T | --roster "worker=2,verifier=1" | --plan '<json>'|FILE] [--title T] [--cwd DIR] [--harness H] [--harness-all H] [--model M] [--no-tab] [--no-worktrees]
+                                                  start a swarm, launch the coordinator; the roster or plan tells it whom to add
+  swarm templates [set <name> --json '{roster | plan}' | rm <name>]   feature-team, pair, pipeline, solo, yours (a plan = members + edges)
+  swarm add <name> [--role ROLE] [--harness H] [--model M] [--args "…"] [--cwd DIR] [--reports-to N] [--verified-by N,…] [--merged-by N,…] -- "<brief>"
+                                                  start a member; a name in the plan brings its role, harness, model and connections
+  swarm plan [--json]                             the plan as it stands: started and planned members, reports/verifies/merges edges
   swarm config [show|set|reset|rm] <role> [--json]  the roles: harness, model, args, prompt (~/.herdr/swarm/roles)
   swarm harnesses [--json]                         the harness table and what is installed
   swarm post [--as NAME] [--kind KIND] "<text>"   post; @name and @all wake those members

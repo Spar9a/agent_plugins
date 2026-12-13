@@ -859,3 +859,35 @@ test("an old swarm without a plan: plan --json derives edges from reports_to", (
   const plan = JSON.parse(swarm(["plan", "--json"]).stdout);
   assert.deepEqual(plan.edges, [{ from: "w1", to: "coordinator", kind: "reports" }]);
 });
+
+test("an unaddressed report whose reports target is a role name or a retired member falls back to a live member of that role, else the coordinator", () => {
+  assert.equal(swarm(["config", "set", "helper", "--json", JSON.stringify({ reports_to: "integrator", prompt: "help" })]).status, 0);
+  const id = newSwarm();
+  assert.equal(swarm(["add", "helper-1", "--role", "helper", "--", "x"]).status, 0);
+  assert.equal(swarm(["add", "integrator-1", "--role", "integrator", "--", "merge"]).status, 0);
+  assert.equal(swarm(["add", "w1", "--reports-to", "integrator-1", "--", "work"]).status, 0);
+  planLive(id, ["helper-1", "integrator-1", "w1"]);
+  fs.writeFileSync(log, "");
+  let r = swarm(["post", "--swarm", id, "--as", "helper-1", "BLOCKED need a merge"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(hcLog().filter((a) => a[0] === "send").map((a) => a[1]), ["t3"], "the live integrator, by role");
+  assert.deepEqual(posts(id).pop().to, ["integrator-1"]);
+  planLive(id, ["helper-1", "w1"]);
+  fs.writeFileSync(log, "");
+  r = swarm(["post", "--swarm", id, "--as", "helper-1", "BLOCKED still"], { HC_TERMINAL_ID: "" });
+  assert.deepEqual(hcLog().filter((a) => a[0] === "send").map((a) => a[1]), ["t1"], "no integrator left: the coordinator");
+  fs.writeFileSync(log, "");
+  r = swarm(["post", "--swarm", id, "--as", "w1", "DONE finished"], { HC_TERMINAL_ID: "" });
+  assert.deepEqual(hcLog().filter((a) => a[0] === "send").map((a) => a[1]), ["t1"], "a retired reports target falls back to the coordinator");
+  assert.deepEqual(posts(id).pop().to, ["coordinator"]);
+});
+
+test("plans refuse unknown harnesses at start and in templates; help lists the plan surface", () => {
+  const bad = { members: [{ name: "w1", role: "worker", harness: "nope" }], edges: [] };
+  let r = swarm(["start", "x", "--plan", JSON.stringify(bad), "--cwd", tmp, "--no-tab"], { HC_TERMINAL_ID: "" });
+  assert.equal(r.status, 2); assert.match(r.stderr, /unknown harness "nope"/); assert.equal(swarmDirs().length, 0);
+  r = swarm(["templates", "set", "t", "--json", JSON.stringify({ plan: bad })]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /unknown harness "nope"/);
+  const help = swarm(["help"]).stdout;
+  for (const w of ["--plan", "--reports-to", "swarm plan", "verified-by"]) assert.ok(help.includes(w), w);
+});
