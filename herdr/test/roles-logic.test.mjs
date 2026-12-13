@@ -39,7 +39,7 @@ test("launchCommand per harness", () => {
   assert.equal(launchCommand(h.claude, { model: "opus", kind: "worker", home }), `claude --model opus ${h.claude.workerArgs}`);
   const codex = launchCommand(h.codex, { model: "gpt-5.4", kind: "worker", home });
   assert.ok(codex.startsWith("codex --no-daemon -m gpt-5.4 "));
-  assert.ok(codex.includes('writable_roots=["/h/.herdr"]') && codex.includes("network_access=true"), codex);
+  assert.ok(codex.includes(`-c 'sandbox_workspace_write.writable_roots=["/h/.herdr"]'`) && codex.includes("network_access=true"), codex);
   assert.equal(launchCommand(h.goose, { model: "gpt-4o", kind: "worker", home }), "env GOOSE_MODEL=gpt-4o goose session");
   assert.equal(launchCommand(h.pi, { model: null, kind: "worker", home, args: "--thinking high" }), "pi --thinking high");
   const oc = launchCommand(h.opencode, { model: "openai/gpt-5", kind: "coordinator", home });

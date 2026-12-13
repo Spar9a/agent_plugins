@@ -126,8 +126,9 @@ const BUILTIN_HARNESSES = {
   codex: {
     command: "codex --no-daemon",
     modelFlag: "-m M",
-    workerArgs: '-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c sandbox_workspace_write.writable_roots=["<home>/.herdr"]',
-    coordinatorArgs: '-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c sandbox_workspace_write.writable_roots=["<home>/.herdr"]',
+    // hc's command parser strips double quotes, so the TOML array is single-quoted whole.
+    workerArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr"]'`,
+    coordinatorArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr"]'`,
   },
   pi: { command: "pi", modelFlag: "--model M", workerArgs: "", coordinatorArgs: "" },
   opencode: {
@@ -416,8 +417,13 @@ function launchMember({ id, title, name, role, kind, harnessName, model, args, c
   const address = r.data?.address ?? name;
   const got = hc(["get", address]).data;
   const sent = got?.first_message?.sent ?? r.data?.first_message?.sent;
-  return { address, sent, reason: got?.first_message?.reason ?? null };
+  const firstMessage = `${body}\n${task}`;
+  // Keep the whole first message when it did not arrive: redeliver resends it, not just the brief.
+  if (sent === false) fs.writeFileSync(firstPath(id, name), firstMessage);
+  return { address, sent, reason: got?.first_message?.reason ?? null, firstMessage };
 }
+
+const firstPath = (id, name) => path.join(dir(id), `first-${name}.md`);
 
 /** Makes the swarm folder and files; labels the coordinator when one is known. */
 function createSwarm(title, cwd, coordinator) {
@@ -563,10 +569,20 @@ function cmdStart(pos, flags) {
   const lines = [`${id}`, `coordinator: ${address} (${harnessName}${model ? `, ${model}` : ""})`];
   const kept = herdrApp(["do", "terminal.keep", JSON.stringify({ terminal: address, place: "tab" })]);
   if (kept && !kept.error) {
-    if (kept.tab) herdrApp(["do", "tab.rename", JSON.stringify({ id: kept.tab, name: `Swarm: ${title}` })]);
-    const r = herdrApp(["do", "pane.split", JSON.stringify({ direction: "right", ...(kept.pane ? { pane: kept.pane } : {}), mod: "swarm", props: { swarm: id } })]);
-    if (r?.pane) herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]);
-    lines.push("shown as a Herdr tab with the Swarm panel beside it");
+    // terminal.keep acknowledges before the tab exists: find the coordinator's tab and pane.
+    let found = null;
+    for (let i = 0; i < 25 && !found; i++) {
+      for (const sp of herdrApp(["ls"])?.spaces ?? []) for (const tb of sp.tabs ?? []) for (const x of tb.terminals ?? []) if (x.terminal === address) found = { tab: tb.id, pane: x.pane };
+      if (!found) sleep(200);
+    }
+    if (found?.tab) herdrApp(["do", "tab.rename", JSON.stringify({ id: found.tab, name: `Swarm: ${title}` })]);
+    if (found?.pane) {
+      const r = herdrApp(["do", "pane.split", JSON.stringify({ direction: "right", pane: found.pane, mod: "swarm", props: { swarm: id } })]);
+      if (r?.pane) herdrApp(["do", "pane.rename", JSON.stringify({ pane: r.pane, name: "Swarm" })]);
+      lines.push("shown as a Herdr tab with the Swarm panel beside it");
+    } else {
+      lines.push(`shown as a Herdr tab; open the panel with: herdr-app do tab.new --name Swarm --mod swarm --props '${JSON.stringify({ swarm: id })}'`);
+    }
   } else {
     lines.push(`Herdr window not reachable; the coordinator runs in hc. Show it with: herdr-app do terminal.keep --terminal ${address} --place tab`);
   }
@@ -643,7 +659,12 @@ function cmdRedeliver(_pos, flags) {
     for (const name of p.undelivered) {
       const m = members.find((x) => x.name === name);
       if (!m || m.status === "blocked" || m.status === "error") continue;
-      if (hc(["send", m.address, deliveryText(name, p.seq, p.from, p.text)]).ok) got.push(name);
+      // An assign whose first message never arrived: resend the whole kept message.
+      const kept = p.kind === "assign" && fs.existsSync(firstPath(id, name)) ? fs.readFileSync(firstPath(id, name), "utf8") : null;
+      if (hc(["send", m.address, kept ?? deliveryText(name, p.seq, p.from, p.text)]).ok) {
+        got.push(name);
+        if (kept) fs.unlinkSync(firstPath(id, name));
+      }
     }
     recordDelivery(id, p.seq, got);
     count += got.length;

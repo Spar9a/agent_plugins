@@ -303,3 +303,44 @@ test("members fails loudly when hc is unreachable", () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /core unreachable/);
 });
+
+test("a failed first message is kept whole and resent by redeliver", () => {
+  const id = newSwarm();
+  setState({ firstMessageFails: true, terminals: [{ address: "t1", labels: { swarm: id, "swarm.name": "coordinator", "swarm.role": "coordinator" }, state: "live", status: { state: "working" } }] });
+  const r = swarm(["add", "w1", "--", "the brief"]);
+  assert.equal(r.status, 0, r.stderr);
+  const kept = path.join(home, id, "first-w1.md");
+  assert.ok(fs.existsSync(kept), "first message kept");
+  const text = fs.readFileSync(kept, "utf8");
+  assert.ok(text.startsWith("You are a worker.") && text.includes("# Swarm worker protocol") && text.includes('You are @w1 in swarm') && text.endsWith("the brief"), text.slice(0, 60));
+  const st = JSON.parse(fs.readFileSync(state, "utf8"));
+  st.firstMessageFails = false;
+  st.terminals.push({ address: "t11", name: "w1", labels: { swarm: id, "swarm.name": "w1", "swarm.role": "worker" }, state: "live", status: { state: "idle" } });
+  setState(st);
+  const rd = swarm(["redeliver"]);
+  assert.equal(rd.status, 0, rd.stderr);
+  const send = hcLog().find((a) => a[0] === "send" && a[1] === "t11");
+  assert.ok(send, "sent to w1");
+  assert.ok(send[2].startsWith("You are a worker."), send[2].slice(0, 60));
+  assert.equal(fs.existsSync(kept), false, "kept message removed after delivery");
+  const p = posts(id).at(-1);
+  assert.deepEqual([p.kind, p.delivered, p.undelivered], ["assign", ["w1"], []]);
+});
+
+test("start waits for the kept tab, renames it and splits the panel beside the coordinator", () => {
+  const FAKE_APP = path.join(here, "..", "fixtures", "fake-herdr-app.cjs");
+  const appLog = path.join(tmp, "app.log");
+  fs.writeFileSync(appLog, "");
+  const r = swarm(["start", "Fix the tests", "--cwd", tmp], { HC_TERMINAL_ID: "", SWARM_HERDR_APP: FAKE_APP, FAKE_APP_LOG: appLog, FAKE_APP_LS_READY: "3", FAKE_APP_KEPT: "t11" });
+  assert.equal(r.status, 0, r.stderr);
+  const calls = fs.readFileSync(appLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const doCalls = calls.filter((a) => a[0] === "do").map((a) => [a[1], JSON.parse(a[2] ?? "{}")]);
+  assert.deepEqual(doCalls[0], ["terminal.keep", { terminal: "t11", place: "tab" }]);
+  assert.ok(calls.filter((a) => a[0] === "ls").length >= 3, "polled ls until the tab appeared");
+  const rename = doCalls.find(([c]) => c === "tab.rename");
+  assert.deepEqual(rename[1], { id: "tabX", name: "Swarm: Fix the tests" });
+  const split = doCalls.find(([c]) => c === "pane.split");
+  assert.equal(split[1].pane, "paneX");
+  assert.equal(split[1].mod, "swarm");
+  assert.match(r.stdout, /tab/);
+});
