@@ -17,7 +17,7 @@ const server = http.createServer((req, res) => {
     const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
     if (url.startsWith("/html")) { res.writeHead(502, { "content-type": "text/html" }); return res.end("<html><body>Bad gateway from nginx " + "x".repeat(400) + "</body></html>"); }
     if (!auth) return send(401, { error: { message: "bad key", type: "authentication_error" } });
-    if (req.method === "GET" && url === "/v1/models") return send(200, { object: "list", data: [{ id: "qwen3-coder-480b" }, { id: "kimi-k2" }] });
+    if (req.method === "GET" && (url === "/v1/models" || url === "/api/paas/v4/models")) return send(200, { object: "list", data: [{ id: "qwen3-coder-480b" }, { id: "kimi-k2" }] });
     if (req.method === "POST" && url === "/v1/messages") return send(200, { id: "msg_fake", type: "message", role: "assistant", model: json.model, content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } });
     if (req.method === "POST" && url === "/v1/chat/completions") return send(200, { id: "chatcmpl_fake", object: "chat.completion", model: json.model, choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } });
     send(404, { error: { message: `no route ${req.method} ${url}` } });

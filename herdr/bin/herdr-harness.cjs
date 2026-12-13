@@ -675,9 +675,21 @@ function describeFailure(r) {
   return `HTTP ${r.status}: ${typeof msg === "string" ? msg : r.text.slice(0, 300)}`;
 }
 
+/** Gateways whose Anthropic-compatible API lives on another prefix than their OpenAI one. */
+const ANTHROPIC_PREFIXES = { "api.z.ai": "https://api.z.ai/api/anthropic", "openrouter.ai": "https://openrouter.ai/api", "api.moonshot.ai": "https://api.moonshot.ai/anthropic", "api.moonshot.cn": "https://api.moonshot.cn/anthropic", "api.minimax.io": "https://api.minimax.io/anthropic", "api.minimaxi.com": "https://api.minimaxi.com/anthropic", "api.deepseek.com": "https://api.deepseek.com/anthropic", "open.bigmodel.cn": "https://open.bigmodel.cn/api/anthropic" };
+/** The known Anthropic-compatible base URL for a host, or null. */
+function anthropicBaseHint(baseUrl) {
+  const host = hostOf(baseUrl);
+  const hint = ANTHROPIC_PREFIXES[host] ?? null;
+  return hint && hint !== String(baseUrl).replace(/\/+$/, "") ? hint : null;
+}
+
 async function cmdModels(pos, flags) {
   const { h } = targetHarness(pos, flags, "models");
-  const r = await call(endpointUrl(h.endpoint.base_url, "/v1/models"), { method: "GET", headers: authHeaders(h) }, 5000);
+  const headers = authHeaders(h);
+  // /v1/models first; a base that already ends in a version segment (…/api/paas/v4) lists at <base>/models.
+  let r = await call(endpointUrl(h.endpoint.base_url, "/v1/models"), { method: "GET", headers }, 5000);
+  if (!r.error && r.status === 404) r = await call(endpointUrl(h.endpoint.base_url, "/models"), { method: "GET", headers }, 5000);
   if (r.error || r.status < 200 || r.status >= 300) throw new Failure(`could not fetch models from ${h.endpoint.base_url}: ${describeFailure(r)}`);
   const ids = (Array.isArray(r.body?.data) ? r.body.data : Array.isArray(r.body?.models) ? r.body.models : []).map((m) => (typeof m === "string" ? m : m?.id)).filter(Boolean);
   return flags.json ? JSON.stringify(ids) : ids.join("\n");
@@ -692,7 +704,12 @@ async function cmdTest(pos, flags) {
   const model = r.body?.model ?? null;
   const shaped = kind === "openai" ? Array.isArray(r.body?.choices) : r.body?.type === "message" || Array.isArray(r.body?.content);
   const ok = !r.error && r.status >= 200 && r.status < 300 && shaped;
-  const result = { ok, status: r.status, ms: r.ms, model, url, error: ok ? null : !r.error && r.status >= 200 && r.status < 300 ? `HTTP ${r.status} but not a ${kind} response: ${r.text.slice(0, 300)}` : describeFailure(r) };
+  let error = ok ? null : !r.error && r.status >= 200 && r.status < 300 ? `HTTP ${r.status} but not a ${kind} response: ${r.text.slice(0, 300)}` : describeFailure(r);
+  if (!ok && r.status === 404 && kind === "anthropic") {
+    const hint = anthropicBaseHint(h.endpoint.base_url);
+    error += `. Claude Code calls ${url}; this base has no Anthropic-compatible route there. ${hint ? `For ${hostOf(h.endpoint.base_url)} use ${hint}` : "Gateways usually serve it on another prefix (z.ai: /api/anthropic, OpenRouter: /api, LiteLLM: the proxy root)"}`;
+  }
+  const result = { ok, status: r.status, ms: r.ms, model, url, error };
   if (saved) { h.meta.tested = now(); h.meta.test_ok = ok; saveHarness({ ...h, meta: { ...h.meta, updated: h.meta.updated } }, { keepUpdated: true }); }
   const text = flags.json ? JSON.stringify(result) : ok ? `✓ ${result.status} OK · ${result.ms} ms · ${model ?? "model not reported"}` : `✗ ${result.error} (${result.ms} ms)`;
   if (!ok) { process.stdout.write(text + "\n"); throw new Failure(`connection test failed for ${h.name}`); }
@@ -798,5 +815,5 @@ function fail(e) {
   return e.exit ?? 1;
 }
 
-module.exports = { ...PURE_EXPORTS, parseArgv, main, Usage, Failure, hostOf, linkLines };
+module.exports = { ...PURE_EXPORTS, parseArgv, main, Usage, Failure, hostOf, linkLines, anthropicBaseHint };
 if (require.main === module) Promise.resolve(main()).then((code) => { process.exitCode = code; });

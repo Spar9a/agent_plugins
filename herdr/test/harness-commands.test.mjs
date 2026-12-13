@@ -1,4 +1,6 @@
 import { test, beforeEach } from "node:test";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -456,4 +458,27 @@ test("layout add-button refuses shipped layouts and layouts without a footer", (
   r = run(["layout", "add-button", "--layout", f]);
   assert.equal(r.status, 2); assert.match(r.stderr, /footer/);
   assert.equal(run(["layout", "add-button"]).status, 2);
+});
+
+// ---------------------------------------------------------------- endpoint prefixes (z.ai-style gateways)
+
+test("models falls back to <base>/models when <base>/v1/models is missing", () => {
+  set(gw({ endpoint: { base_url: `http://127.0.0.1:${port}/api/paas/v4`, api_key: { from: "env", name: "LITELLM_KEY" } } }));
+  assert.deepEqual(json(["models", "claude-qwen", "--json"], { LITELLM_KEY: "sekrit" }), ["qwen3-coder-480b", "kimi-k2"]);
+  const paths = gwSeen().map((r) => r.path);
+  assert.ok(paths.includes("/api/paas/v4/v1/models") && paths.includes("/api/paas/v4/models"));
+});
+
+test("test: a 404 on /v1/messages explains the Anthropic-compatible prefix, naming the known one for the host", () => {
+  const r = run(["test", "--json", JSON.stringify(gw({ endpoint: { base_url: `http://127.0.0.1:${port}/api/paas/v4`, api_key: { from: "env", name: "LITELLM_KEY" } } }))], { LITELLM_KEY: "sekrit" });
+  assert.equal(r.status, 1);
+  const t = JSON.parse(r.stdout);
+  assert.equal(t.status, 404);
+  assert.match(t.error, /Claude Code calls .*\/api\/paas\/v4\/v1\/messages/);
+  assert.match(t.error, /Anthropic-compatible/);
+  const { anthropicBaseHint } = require("../bin/herdr-harness.cjs");
+  assert.equal(anthropicBaseHint("https://api.z.ai/api/paas/v4"), "https://api.z.ai/api/anthropic");
+  assert.equal(anthropicBaseHint("https://openrouter.ai/api/v1"), "https://openrouter.ai/api");
+  assert.equal(anthropicBaseHint("https://api.moonshot.ai/v1"), "https://api.moonshot.ai/anthropic");
+  assert.equal(anthropicBaseHint("http://localhost:4000/v1"), null);
 });
