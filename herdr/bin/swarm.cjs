@@ -93,6 +93,101 @@ function memberState(status, live) {
   return "standing_by";
 }
 
+// ---------------------------------------------------------------- roles and harnesses (pure)
+
+/** `---\nkey: value\n---\nprompt` -> { meta, prompt }. Values keep everything after the first ": ". */
+function parseRoleFile(text) {
+  const src = (text ?? "").replace(/\r\n/g, "\n");
+  if (!src.startsWith("---\n")) return { meta: {}, prompt: src };
+  const end = src.indexOf("\n---\n", 4);
+  if (end < 0) return { meta: {}, prompt: src };
+  const meta = {};
+  for (const line of src.slice(4, end).split("\n")) {
+    const m = /^([A-Za-z_][\w-]*):\s?(.*)$/.exec(line);
+    if (m) meta[m[1]] = m[2];
+  }
+  return { meta, prompt: src.slice(end + 5) };
+}
+
+function serializeRoleFile(meta, prompt) {
+  const lines = Object.entries(meta ?? {}).filter(([, v]) => v != null && v !== "").map(([k, v]) => `${k}: ${v}`);
+  return `---\n${lines.join("\n")}\n---\n${prompt ?? ""}`;
+}
+
+const validRole = (name) => validName(name);
+
+const BUILTIN_HARNESSES = {
+  claude: {
+    command: "claude",
+    modelFlag: "--model M",
+    workerArgs: '--allowedTools "Bash(swarm post:*) Bash(swarm board:*) Bash(swarm members:*) Bash(swarm protocol:*)"',
+    coordinatorArgs: '--allowedTools "Bash(swarm:*) Bash(hc wait:*) Bash(hc read:*) Bash(hc get:*) Bash(hc ls:*)"',
+  },
+  codex: {
+    command: "codex --no-daemon",
+    modelFlag: "-m M",
+    workerArgs: '-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c sandbox_workspace_write.writable_roots=["<home>/.herdr"]',
+    coordinatorArgs: '-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c sandbox_workspace_write.writable_roots=["<home>/.herdr"]',
+  },
+  pi: { command: "pi", modelFlag: "--model M", workerArgs: "", coordinatorArgs: "" },
+  opencode: {
+    command: `env OPENCODE_CONFIG_CONTENT='{"permission":{"bash":{"swarm *":"allow"}}}' opencode`,
+    modelFlag: "-m M",
+    workerArgs: "",
+    coordinatorArgs: "",
+    coordinatorCommand: `env OPENCODE_CONFIG_CONTENT='{"permission":{"bash":{"swarm *":"allow","hc *":"allow"}}}' opencode`,
+  },
+  "cursor-agent": { command: "cursor-agent", modelFlag: "--model M", workerArgs: "-f", coordinatorArgs: "-f" },
+  goose: { command: "goose session", modelFlag: "env:GOOSE_MODEL", workerArgs: "", coordinatorArgs: "" },
+};
+
+const BUILTIN_ROLES = {
+  coordinator: {
+    harness: "claude", model: "", args: "",
+    description: "Splits the task, starts members, keeps them unblocked, reports to the person.",
+    prompt: "You are the coordinator of this swarm. You split the work into scopes that do not collide, start the members with precise briefs, answer their questions on the board, and report to the person. You do no technical work yourself and you never answer a worker's permission prompt.",
+  },
+  worker: {
+    harness: "claude", model: "", args: "",
+    description: "Owns one scope: the files its brief names, nothing else.",
+    prompt: "You are a worker. You own exactly the files your brief names and nothing else. You verify your own work with the command your brief gives before posting DONE, and you post on the board instead of editing anyone else's files.",
+  },
+  verifier: {
+    harness: "claude", model: "", args: "",
+    description: "Reads diffs, runs the verify command, sends problems back to the owner.",
+    prompt: "You are the verifier. You change no files. When the coordinator mentions you, you read the diff, run the verify command named in the plan, and post either DONE PASS or each failure addressed to the worker that owns it, with the exact command and output that shows it.",
+  },
+  monitor: {
+    harness: "claude", model: "", args: "",
+    description: "Stays quiet while progress is made; posts only if everyone goes silent.",
+    prompt: "You are the monitor. You stay silent while the board shows progress. Only when every member has been quiet for a long time and the work is not done do you post one QUESTION to the coordinator naming who is silent and since when.",
+  },
+};
+
+/** Built-ins with user overrides merged field by field; unknown harnesses are added whole. */
+function mergeHarnesses(builtins, overrides) {
+  const out = {};
+  for (const [k, v] of Object.entries(builtins)) out[k] = { ...v };
+  for (const [k, v] of Object.entries(overrides ?? {})) out[k] = { ...(out[k] ?? {}), ...(v ?? {}) };
+  return out;
+}
+
+/** The template `command` line: command + model flag + the kind's safe args + the role's args. */
+function launchCommand(h, { model, args, kind, home }) {
+  const sub = (s) => (s ?? "").replace(/<home>/g, home ?? os.homedir());
+  let command = sub(kind === "coordinator" && h.coordinatorCommand ? h.coordinatorCommand : h.command);
+  const parts = [];
+  if (model) {
+    const flag = h.modelFlag ?? "--model M";
+    if (flag.startsWith("env:")) command = `env ${flag.slice(4)}=${model} ${command}`;
+    else parts.push(flag.replace(/\bM\b/, model));
+  }
+  const kindArgs = sub(kind === "coordinator" ? h.coordinatorArgs : h.workerArgs);
+  if (kindArgs) parts.push(kindArgs);
+  if (args) parts.push(sub(args));
+  return [command, ...parts].join(" ").trim();
+}
+
 // ---------------------------------------------------------------- I/O
 
 const fs = require("fs");
@@ -537,5 +632,5 @@ function main(argv = process.argv.slice(2)) {
   }
 }
 
-module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState, protocolText, parseArgv, main };
+module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState, protocolText, parseArgv, main, parseRoleFile, serializeRoleFile, BUILTIN_ROLES, BUILTIN_HARNESSES, mergeHarnesses, launchCommand, validRole };
 if (require.main === module) process.exitCode = main();
