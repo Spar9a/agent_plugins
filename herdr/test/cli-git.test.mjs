@@ -92,3 +92,69 @@ test("new from inside a repo sets up git too", () => {
   assert.equal(meta(id).git.integration, `swarm/${id}/integration`);
   assert.ok(fs.existsSync(wt(id, "_integration")));
 });
+
+// ---------------------------------------------------------------- merge and branches
+
+const board = (id) => fs.readFileSync(path.join(home, id, "board.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((p) => p.seq);
+const branches = (id) => JSON.parse(ok(["branches", "--swarm", id, "--json"]));
+
+test("branches reports ahead/behind/merged/dirty per member and the integration branch", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]); ok(["add", "w2", "--swarm", id, "--", "Do y"]);
+  commit(wt(id, "w1"), "a.txt", "a\n", "w1: add a");
+  fs.writeFileSync(path.join(wt(id, "w2"), "scratch.txt"), "wip");
+  const b = branches(id);
+  assert.deepEqual(b.integration, { branch: `swarm/${id}/integration`, base: "main", ahead_of_base: 0, dirty: false, pr: null });
+  const w1 = b.members.find((m) => m.name === "w1");
+  assert.deepEqual([w1.branch, w1.ahead, w1.behind, w1.merged, w1.dirty, w1.subject], [`swarm/${id}/w1`, 1, 0, false, false, "w1: add a"]);
+  const w2 = b.members.find((m) => m.name === "w2");
+  assert.deepEqual([w2.ahead, w2.merged, w2.dirty, w2.subject], [0, true, true, null]);
+  assert.match(ok(["branches", "--swarm", id]), /w1 .*↑1 ↓0/);
+});
+
+test("merge brings a member's commits into the integration branch and posts MERGED", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  commit(wt(id, "w1"), "a.txt", "a\n", "w1: add a");
+  const out = ok(["merge", "w1", "--swarm", id]);
+  assert.match(out, /merged swarm\/.*\/w1 into swarm\/.*\/integration/);
+  assert.ok(fs.existsSync(path.join(wt(id, "_integration"), "a.txt")));
+  assert.equal(git(wt(id, "_integration"), "log", "--oneline", "-1").includes("Merge"), true, "a --no-ff merge commit");
+  const b = branches(id);
+  assert.equal(b.members[0].merged, true); assert.equal(b.integration.ahead_of_base, 2);
+  assert.ok(board(id).some((p) => p.kind === "system" && /MERGED @w1/.test(p.text)));
+  assert.match(ok(["merge", "w1", "--swarm", id]), /nothing to merge/);
+});
+
+test("merge on a conflict aborts by default and posts CONFLICT; --keep leaves it for resolution; --to addresses someone else", () => {
+  const id = start();
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]); ok(["add", "w2", "--swarm", id, "--", "Do y"]);
+  commit(wt(id, "w1"), "README.md", "from w1\n", "w1: readme");
+  commit(wt(id, "w2"), "README.md", "from w2\n", "w2: readme");
+  ok(["merge", "w1", "--swarm", id]);
+  const r = swarm(["merge", "w2", "--swarm", id]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /conflict/i); assert.match(r.stderr, /README.md/);
+  assert.equal(git(wt(id, "_integration"), "status", "--porcelain"), "", "merge aborted, worktree clean");
+  const post = board(id).find((p) => /CONFLICT @coordinator/.test(p.text));
+  assert.ok(post); assert.match(post.text, /README.md/); assert.match(post.text, /swarm merge w2 --keep/);
+  const r2 = swarm(["merge", "w2", "--swarm", id, "--keep", "--to", "integrator-1"]);
+  assert.equal(r2.status, 1);
+  assert.ok(fs.existsSync(path.join(wt(id, "_integration"), ".git")) && git(wt(id, "_integration"), "rev-parse", "-q", "--verify", "MERGE_HEAD"));
+  assert.match(fs.readFileSync(path.join(wt(id, "_integration"), "README.md"), "utf8"), /<<<<<<<|>>>>>>>/);
+  assert.ok(board(id).some((p) => /CONFLICT @integrator-1/.test(p.text) && /left in/.test(p.text)));
+  // once resolved and committed by hand, branches shows it merged
+  fs.writeFileSync(path.join(wt(id, "_integration"), "README.md"), "both\n");
+  git(wt(id, "_integration"), "add", "-A"); git(wt(id, "_integration"), "commit", "-q", "--no-edit");
+  assert.equal(branches(id).members.find((m) => m.name === "w2").merged, true);
+});
+
+test("merge refuses a swarm without worktrees and an unknown member", () => {
+  const id = start(["--no-worktrees"]);
+  ok(["add", "w1", "--swarm", id, "--", "Do x"]);
+  const r = swarm(["merge", "w1", "--swarm", id]);
+  assert.equal(r.status, 2); assert.match(r.stderr, /no worktrees/);
+  const id2 = start();
+  assert.equal(swarm(["merge", "nobody", "--swarm", id2]).status, 2);
+  assert.deepEqual(branches(id2).members, []);
+});

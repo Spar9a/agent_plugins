@@ -598,6 +598,82 @@ function memberWorktree(id, name) {
   return { cwd: worktree, branch, worktree };
 }
 
+/** One member's branch against the integration branch; null when the member has no worktree. */
+function branchState(id, name, rec, g) {
+  if (!rec?.branch) return null;
+  const repo = g.repo;
+  const has = git(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${rec.branch}`]).ok;
+  if (!has) return { name, branch: rec.branch, ahead: 0, behind: 0, merged: false, dirty: false, subject: null, missing: true };
+  const lr = git(repo, ["rev-list", "--left-right", "--count", `${g.integration}...${rec.branch}`]).out.split(/\s+/).map(Number);
+  const merged = git(repo, ["merge-base", "--is-ancestor", rec.branch, g.integration]).ok;
+  const dirty = rec.worktree && fs.existsSync(rec.worktree) ? git(rec.worktree, ["status", "--porcelain"]).out.trim() !== "" : false;
+  const ahead = lr[1] ?? 0;
+  const subject = ahead ? git(repo, ["log", "-1", "--format=%s", rec.branch]).out : null;
+  return { name, branch: rec.branch, ahead, behind: lr[0] ?? 0, merged, dirty, subject, missing: false };
+}
+
+function integrationState(id, g) {
+  const wtI = wtDir(id, "_integration");
+  const meta = readMeta(id);
+  const aheadOfBase = g.base && g.base !== "HEAD" ? Number(git(g.repo, ["rev-list", "--count", `${g.base}..${g.integration}`]).out) || 0 : 0;
+  return { branch: g.integration, base: g.base, ahead_of_base: aheadOfBase, dirty: fs.existsSync(wtI) ? git(wtI, ["status", "--porcelain"]).out.trim() !== "" : false, pr: meta.pr ?? null };
+}
+
+function requireWorktrees(id) {
+  const g = readMeta(id).git;
+  if (!g?.worktrees) throw new Usage(`swarm ${id} has no worktrees (not a git folder, or started with --no-worktrees); branch commands do not apply`);
+  if (!fs.existsSync(path.join(wtDir(id, "_integration"), ".git"))) {
+    const r = git(g.repo, ["worktree", "add", "-q", wtDir(id, "_integration"), g.integration]);
+    if (!r.ok) throw new GitError(`the integration worktree is gone and could not be recreated: ${r.err}`);
+  }
+  return g;
+}
+
+function cmdBranches(_pos, flags) {
+  const id = requireSwarm(flags);
+  const g = readMeta(id).git;
+  if (!g?.worktrees) { if (flags.json) return JSON.stringify({ worktrees: false, integration: null, members: [] }); return `swarm ${id} has no worktrees`; }
+  requireWorktrees(id);
+  const meta = readMeta(id);
+  const members = Object.entries(meta.members ?? {}).map(([name, rec]) => branchState(id, name, rec, g)).filter(Boolean);
+  const out = { worktrees: true, integration: integrationState(id, g), members };
+  if (flags.json) return JSON.stringify(out);
+  const lines = [`${out.integration.branch}  ${out.integration.ahead_of_base} commit${out.integration.ahead_of_base === 1 ? "" : "s"} ahead of ${out.integration.base}${out.integration.dirty ? "  (dirty)" : ""}${out.integration.pr ? `  PR ${out.integration.pr}` : ""}`];
+  for (const m of members) lines.push(`${m.name.padEnd(14)} ${m.branch}  ↑${m.ahead} ↓${m.behind}  ${m.missing ? "branch missing" : m.merged ? "merged" : "not merged"}${m.dirty ? "  dirty" : ""}${m.subject ? `  "${m.subject}"` : ""}`);
+  return lines.join("\n");
+}
+
+/** Merges a member's branch into the integration branch (inside the integration worktree). */
+function cmdMerge(pos, flags) {
+  const id = requireSwarm(flags);
+  const name = pos[0];
+  if (!name) throw new Usage("usage: swarm merge <name> [--keep] [--to NAME]");
+  const g = requireWorktrees(id);
+  const rec = readMeta(id).members?.[name];
+  if (!rec) throw new Usage(`no record of @${name} in this swarm`);
+  if (!rec.branch) throw new Usage(`@${name} has no branch (started with --cwd)`);
+  const st = branchState(id, name, rec, g);
+  if (st.missing) throw new Usage(`branch ${rec.branch} no longer exists`);
+  if (st.ahead === 0) return `nothing to merge: ${rec.branch} has no commits beyond ${g.integration}`;
+  const wtI = wtDir(id, "_integration");
+  if (git(wtI, ["status", "--porcelain"]).out.trim() !== "") throw new Usage(`the integration worktree ${wtI} has uncommitted changes (a merge left with --keep?); commit or clean it first`);
+  const r = git(wtI, ["merge", "--no-ff", "--no-edit", "-m", `Merge ${rec.branch} (@${name}) into ${g.integration}`, rec.branch]);
+  const who = safeSelf(id, flags);
+  if (r.ok) {
+    systemPost(id, `MERGED @${name}: ${rec.branch} → ${g.integration} by @${who} (${st.ahead} commit${st.ahead === 1 ? "" : "s"}${st.subject ? `, last: "${st.subject}"` : ""}).`);
+    return `merged ${rec.branch} into ${g.integration} (${st.ahead} commit${st.ahead === 1 ? "" : "s"})`;
+  }
+  const files = git(wtI, ["diff", "--name-only", "--diff-filter=U"]).out.split("\n").filter(Boolean);
+  const to = flags.to ? String(flags.to) : "coordinator";
+  if (flags.keep) {
+    systemPost(id, `CONFLICT @${to}: merging ${rec.branch} into ${g.integration} conflicts in ${files.join(", ") || "(see git status)"}; the merge is left in ${wtI} for resolution (fix the files, git add, git commit).`);
+    throw new GitError(`conflict merging ${rec.branch}: ${files.join(", ")}; left in progress in ${wtI}`);
+  }
+  git(wtI, ["merge", "--abort"]);
+  systemPost(id, `CONFLICT @${to}: merging ${rec.branch} into ${g.integration} conflicts in ${files.join(", ") || "(see git status)"}; merge aborted. Options: ask @${name} to rebase onto ${g.integration} and post DONE again; or \`swarm merge ${name} --keep\` and resolve in ${wtI}; or hand it to an integrator.`);
+  throw new GitError(`conflict merging ${rec.branch} into ${g.integration}: ${files.join(", ")} (aborted; swarm merge ${name} --keep leaves it for resolution)`);
+}
+
 // ---------------------------------------------------------------- protocol text
 
 function protocolText(role, vars = {}) {
@@ -1199,7 +1275,7 @@ const HELP = `swarm: a coordinator, parallel workers and a live @mention board o
 The current swarm is the caller's own (hc labels), else --swarm <id> / $SWARM_ID, else the newest live one.
 Files: ${swarmHome()}/<id>/{swarm.json,board.jsonl}`;
 
-const VALUE_FLAGS = new Set(["args", "model", "harness", "title", "cwd", "reason", "swarm", "as", "kind", "since", "last", "mentions", "role", "permission-mode", "name", "agent", "harness-all"]);
+const VALUE_FLAGS = new Set(["args", "model", "harness", "title", "cwd", "reason", "swarm", "as", "kind", "since", "last", "mentions", "role", "permission-mode", "name", "agent", "harness-all", "to", "base"]);
 
 /** `--k v`, `--k=v`, bare `--k`; `--` ends flags. A value flag always takes the next token, even one starting with dashes (`--args "--thinking high"`). */
 function parseArgv(argv) {
@@ -1226,7 +1302,7 @@ function parseArgv(argv) {
   return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
 }
 
-const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, layout: cmdLayout, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
+const COMMANDS = { new: cmdNew, start: cmdStart, add: cmdAdd, config: cmdConfig, templates: cmdTemplates, harnesses: cmdHarnesses, layout: cmdLayout, post: cmdPost, stop: cmdStop, pause: cmdPause, resume: cmdResume, restart: cmdRestart, remove: cmdRetire, approve: cmdApprove, deny: cmdDeny, archive: cmdArchive, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol, merge: cmdMerge, branches: cmdBranches };
 
 function main(argv = process.argv.slice(2)) {
   const [cmd, ...more] = argv;
