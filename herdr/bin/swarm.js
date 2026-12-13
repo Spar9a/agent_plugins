@@ -82,10 +82,358 @@ function memberState(status, live) {
   return "standing_by";
 }
 
-function main() {
-  process.stderr.write("swarm: not implemented yet\n");
-  process.exit(2);
+// ---------------------------------------------------------------- I/O
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+const ROLES = new Set(["worker", "verifier", "monitor"]);
+const swarmHome = () => process.env.SWARM_HOME || path.join(os.homedir(), ".herdr", "swarms");
+const myTerminal = () => process.env.HC_TERMINAL_ID || null;
+
+class Usage extends Error { constructor(msg) { super(msg); this.exit = 2; } }
+class HcError extends Error { constructor(msg) { super(msg); this.exit = 1; } }
+
+/** Runs hc; `json` adds --json right after the subcommand (never after `--`). */
+function hc(args, { json = true } = {}) {
+  const argv = json ? [args[0], "--json", ...args.slice(1)] : args;
+  const r = spawnSync(process.env.SWARM_HC || "hc", argv, { encoding: "utf8" });
+  if (r.error) throw new HcError(`cannot run hc: ${r.error.message}`);
+  let data = null;
+  if (json && r.stdout.trim()) { try { data = JSON.parse(r.stdout); } catch { data = null; } }
+  return { ok: r.status === 0, out: r.stdout, err: r.stderr, data };
 }
 
-module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState };
-if (require.main === module) main();
+function statusWord(t) {
+  return typeof t?.status === "string" ? t.status : t?.status?.state;
+}
+
+const dir = (id) => path.join(swarmHome(), id);
+const metaPath = (id) => path.join(dir(id), "swarm.json");
+const boardPath = (id) => path.join(dir(id), "board.jsonl");
+const readMeta = (id) => JSON.parse(fs.readFileSync(metaPath(id), "utf8"));
+const writeMeta = (id, meta) => fs.writeFileSync(metaPath(id), JSON.stringify(meta, null, 2) + "\n");
+const readBoard = (id) => parseBoard(fs.existsSync(boardPath(id)) ? fs.readFileSync(boardPath(id), "utf8") : "");
+
+function listSwarms() {
+  if (!fs.existsSync(swarmHome())) return [];
+  return fs.readdirSync(swarmHome()).filter((d) => fs.existsSync(metaPath(d))).sort().reverse().map((d) => { try { return readMeta(d); } catch { return null; } }).filter(Boolean);
+}
+
+/** The caller's own terminal as hc sees it (null outside hc or when hc fails). */
+let selfCache;
+function selfTerminal() {
+  if (selfCache !== undefined) return selfCache;
+  const me = myTerminal();
+  selfCache = me ? (hc(["get", me]).data ?? null) : null;
+  return selfCache;
+}
+
+function currentSwarm(flags) {
+  if (flags.swarm) return String(flags.swarm);
+  if (process.env.SWARM_ID) return process.env.SWARM_ID;
+  const mine = selfTerminal()?.labels?.swarm;
+  if (mine) return mine;
+  return listSwarms().find((m) => m.status === "live")?.id ?? null;
+}
+
+function requireSwarm(flags) {
+  const id = currentSwarm(flags);
+  if (!id || !fs.existsSync(metaPath(id))) throw new Usage("not in a swarm; run `swarm new \"<title>\"` or pass --swarm <id>");
+  return id;
+}
+
+function toMember(t) {
+  const l = t.labels ?? {};
+  return { name: l["swarm.name"], role: l["swarm.role"] ?? "worker", model: l["swarm.model"] ?? null, address: t.address, status: statusWord(t) ?? null, since: t.status_ms ?? null, live: true };
+}
+
+function liveMembers(id) {
+  const r = hc(["ls", "--label", `swarm=${id}`]);
+  const ts = r.data?.terminals ?? [];
+  return ts.filter((t) => t.labels?.["swarm.name"]).map(toMember);
+}
+
+function allMembers(id) {
+  const live = liveMembers(id);
+  const retired = (readMeta(id).retired ?? []).filter((x) => !live.some((m) => m.name === x.name)).map((x) => ({ ...x, model: x.model ?? null, status: null, since: x.at ?? null, live: false }));
+  return [...live, ...retired].map((m) => ({ ...m, state: memberState(m.status, m.live) }));
+}
+
+/** Who the caller posts as: --as, else its own swarm.name label, else "you". */
+function selfName(id, flags) {
+  if (flags.as) return String(flags.as);
+  const t = selfTerminal();
+  if (t?.labels?.swarm === id && t.labels["swarm.name"]) return t.labels["swarm.name"];
+  return "you";
+}
+
+const deliveryText = (name, seq, from, text) => `@${name} board #${seq} from @${from}: ${text}`;
+
+/** Appends a post, delivering it to its recipients first. Returns the written post. */
+function post(id, { from, text, kind, to, deliverTo, skipDelivery = false }) {
+  const members = liveMembers(id);
+  const recipientsOf = to ?? mentions(text);
+  const seq = readBoard(id).posts.length + 1;
+  const delivered = [];
+  const undelivered = [];
+  let skip = [];
+  if (!skipDelivery) {
+    const r = recipients({ from, to: recipientsOf }, members);
+    skip = r.skip;
+    for (const m of r.deliver) {
+      const sent = hc(["send", m.address, deliveryText(m.name, seq, from, text)]);
+      (sent.ok ? delivered : undelivered).push(m.name);
+    }
+  }
+  const p = { seq, at: Date.now(), from, to: recipientsOf, kind: kind ?? kindOf(text), text, delivered: deliverTo ?? delivered, undelivered };
+  fs.appendFileSync(boardPath(id), JSON.stringify(p) + "\n");
+  return { post: p, skip };
+}
+
+function systemPost(id, text) {
+  return post(id, { from: "coordinator", text, kind: "system", to: [], skipDelivery: true }).post;
+}
+
+// ---------------------------------------------------------------- protocol text
+
+function protocolText(role, vars = {}) {
+  const name = vars.name ?? "<name>";
+  const title = vars.title ?? "<title>";
+  if (role === "worker") {
+    return `# Swarm worker protocol\n\nYou are @${name}, a worker in the swarm "${title}".`;
+  }
+  return `# Swarm coordinator protocol\n\nYou coordinate the swarm "${title}".`;
+}
+
+// ---------------------------------------------------------------- commands
+
+const fmtTime = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}`; };
+
+function cmdNew(pos, flags) {
+  const title = pos.join(" ").trim();
+  if (!title) throw new Usage("usage: swarm new \"<title>\" [--cwd DIR]");
+  const id = swarmId(title);
+  fs.mkdirSync(dir(id), { recursive: true });
+  const me = myTerminal();
+  const meta = { id, title, created: Date.now(), cwd: flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd(), coordinator: me, status: "live", retired: [] };
+  writeMeta(id, meta);
+  fs.writeFileSync(boardPath(id), "");
+  if (me) {
+    const r = hc(["label", me, `swarm=${id}`, "swarm.name=coordinator", "swarm.role=coordinator"]);
+    if (!r.ok) process.stderr.write(`swarm: could not label ${me} as coordinator: ${r.err.trim()}\n`);
+  } else {
+    process.stderr.write("swarm: not inside an hc terminal (HC_TERMINAL_ID unset): no coordinator labeled\n");
+  }
+  systemPost(id, `Swarm "${title}" started by @coordinator${me ? ` (${me})` : ""}.`);
+  return `${id}\nBoard: ${boardPath(id)}\nOpen the panel in Herdr: swarm open\nAdd workers: swarm add <name> --role worker -- "<brief>"`;
+}
+
+function cmdAdd(pos, flags, brief) {
+  const id = requireSwarm(flags);
+  const name = pos[0];
+  if (!name) throw new Usage("usage: swarm add <name> [--role worker|verifier|monitor] [--model M] [--cwd DIR] [--agent claude] -- \"<brief>\"");
+  if (!validName(name)) throw new Usage(`invalid name "${name}": a-z, 0-9, - and _, starting with a letter, max 32; not all/you/coordinator`);
+  if (!brief) throw new Usage("a brief is required after --");
+  const role = String(flags.role ?? "worker");
+  if (!ROLES.has(role)) throw new Usage(`role must be one of ${[...ROLES].join(", ")}`);
+  if (liveMembers(id).some((m) => m.name === name)) throw new Usage(`name "${name}" is taken in this swarm`);
+  const meta = readMeta(id);
+  const agent = String(flags.agent ?? "claude");
+  if (agent !== "claude") throw new Usage(`agent "${agent}" is not wired yet; only claude for now`);
+  const model = flags.model ? String(flags.model) : null;
+  const first = `${protocolText("worker", { name, title: meta.title, id, role })}\n\n## Your brief\n\n${brief}`;
+  const argv = ["claude", ...(model ? ["--model", model] : []), first];
+  const labels = [`swarm=${id}`, `swarm.name=${name}`, `swarm.role=${role}`, ...(model ? [`swarm.model=${model}`] : [])];
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : meta.cwd;
+  const args = ["run", "--bg", "--outlive-parent", "--name", name, "--cwd", cwd];
+  for (const l of labels) args.push("--label", l);
+  args.push("--", ...argv);
+  const r = hc(args);
+  if (!r.ok) throw new HcError(`hc run failed: ${(r.err || r.out).trim()}`);
+  const address = r.data?.address ?? name;
+  const got = hc(["get", address]).data;
+  const sent = got?.first_message?.sent ?? r.data?.first_message?.sent;
+  if (sent === false) process.stderr.write(`swarm: the brief was NOT delivered to @${name} (${got?.first_message?.reason ?? "unknown reason"}); hc read ${address}, then swarm post "@${name} <brief>"\n`);
+  post(id, { from: selfName(id, flags), text: brief, kind: "assign", to: [name], deliverTo: [name], skipDelivery: true });
+  return `@${name} started as ${address} (${role}${model ? `, ${model}` : ""})`;
+}
+
+function cmdPost(pos, flags) {
+  const id = requireSwarm(flags);
+  const text = pos.join(" ").trim();
+  if (!text) throw new Usage("usage: swarm post [--as NAME] [--kind KIND] \"<text>\"");
+  const { post: p, skip } = post(id, { from: selfName(id, flags), text, kind: flags.kind ? String(flags.kind) : undefined });
+  const lines = [`#${p.seq} posted as @${p.from}`];
+  if (p.delivered.length) lines.push(`delivered: ${p.delivered.map((n) => "@" + n).join(" ")}`);
+  if (p.undelivered.length) lines.push(`undelivered: ${p.undelivered.map((n) => "@" + n).join(" ")} (blocked or unreachable; run \`swarm redeliver\` later)`);
+  if (skip.length) lines.push(`unknown members: ${skip.map((n) => "@" + n).join(" ")}`);
+  return lines.join("\n");
+}
+
+function cmdRedeliver(_pos, flags) {
+  const id = requireSwarm(flags);
+  const { posts } = readBoard(id);
+  const members = liveMembers(id);
+  let count = 0;
+  for (const p of posts) {
+    if (!p.undelivered.length) continue;
+    for (const name of [...p.undelivered]) {
+      const m = members.find((x) => x.name === name);
+      if (!m || m.status === "blocked" || m.status === "error") continue;
+      if (hc(["send", m.address, deliveryText(name, p.seq, p.from, p.text)]).ok) {
+        p.undelivered = p.undelivered.filter((n) => n !== name);
+        p.delivered.push(name);
+        count++;
+      }
+    }
+  }
+  fs.writeFileSync(boardPath(id), posts.map((p) => JSON.stringify(p)).join("\n") + (posts.length ? "\n" : ""));
+  return `redelivered ${count}`;
+}
+
+function cmdBoard(_pos, flags) {
+  const id = requireSwarm(flags);
+  const { posts, bad } = readBoard(id);
+  let list = posts;
+  if (flags.since != null) list = list.filter((p) => p.seq > Number(flags.since));
+  if (flags.mentions) { const n = String(flags.mentions); list = list.filter((p) => p.from === n || p.to.includes(n) || p.to.includes("all")); }
+  if (flags.last != null) list = list.slice(-Number(flags.last));
+  if (bad) process.stderr.write(`swarm: ${bad} unreadable post${bad === 1 ? "" : "s"} skipped\n`);
+  if (flags.json) return JSON.stringify(list);
+  if (!list.length) return "(no posts)";
+  return list.map((p) => {
+    const kind = p.kind === "note" ? "" : `[${p.kind.toUpperCase()}] `;
+    const extra = p.undelivered.length ? `\n    → undelivered: ${p.undelivered.map((n) => "@" + n).join(" ")}` : "";
+    return `#${p.seq} ${fmtTime(p.at)} @${p.from} ${kind}${p.text}${extra}`;
+  }).join("\n");
+}
+
+function cmdMembers(_pos, flags) {
+  const id = requireSwarm(flags);
+  const ms = allMembers(id);
+  if (flags.json) return JSON.stringify(ms);
+  if (!ms.length) return "(no members)";
+  const w = Math.max(...ms.map((m) => m.name.length)) + 1;
+  return ms.map((m) => `@${m.name.padEnd(w)} ${m.role.padEnd(11)} ${m.state.padEnd(12)} ${(m.status ?? "-").padEnd(8)} ${m.address}${m.model ? `  ${m.model}` : ""}`).join("\n");
+}
+
+function cmdRetire(pos, flags) {
+  const id = requireSwarm(flags);
+  const name = pos[0];
+  if (!name) throw new Usage("usage: swarm retire <name> [--reason TEXT]");
+  const m = liveMembers(id).find((x) => x.name === name);
+  if (!m) {
+    if ((readMeta(id).retired ?? []).some((x) => x.name === name)) return `@${name} is already retired`;
+    throw new Usage(`no live member "${name}"`);
+  }
+  if (m.role === "coordinator") throw new Usage("the coordinator cannot be retired; use `swarm done`");
+  hc(["kill", m.address]);
+  hc(["rm", m.address]);
+  const meta = readMeta(id);
+  meta.retired = [...(meta.retired ?? []), { name: m.name, address: m.address, role: m.role, model: m.model, at: Date.now(), reason: flags.reason ? String(flags.reason) : null }];
+  writeMeta(id, meta);
+  systemPost(id, `@${name} retired${flags.reason ? ` (${flags.reason})` : ""}.`);
+  return `@${name} retired (${m.address})`;
+}
+
+function cmdDone(_pos, flags) {
+  const id = requireSwarm(flags);
+  const meta = readMeta(id);
+  meta.status = "done";
+  meta.finished = Date.now();
+  writeMeta(id, meta);
+  systemPost(id, `Swarm "${meta.title}" done.`);
+  return `${id} done`;
+}
+
+function cmdLs(_pos, flags) {
+  const list = listSwarms();
+  if (flags.json) return JSON.stringify(list);
+  if (!list.length) return "(no swarms)";
+  return list.map((m) => `${m.id}  ${m.status.padEnd(4)}  ${m.title}  (${readBoard(m.id).posts.length} posts)`).join("\n");
+}
+
+function herdrApp(args) {
+  const r = spawnSync(process.env.SWARM_HERDR_APP || "herdr-app", args, { encoding: "utf8" });
+  if (r.error || r.status !== 0) return null;
+  try { return JSON.parse(r.stdout); } catch { return null; }
+}
+
+function cmdOpen(_pos, flags) {
+  const id = requireSwarm(flags);
+  const props = { swarm: id };
+  const me = myTerminal();
+  let pane = null;
+  const ls = herdrApp(["ls"]);
+  for (const s of ls?.spaces ?? []) for (const t of s.tabs ?? []) for (const x of t.terminals ?? []) if (x.terminal === me) pane = x.pane;
+  const cmd = pane ? ["do", "pane.split", JSON.stringify({ direction: "right", pane, mod: "swarm", props })] : ["do", "tab.new", JSON.stringify({ name: "Swarm", mod: "swarm", props })];
+  const r = herdrApp(cmd);
+  if (!r || r.error) return `Herdr window not reachable (${r?.error ?? "no window"}); the swarm still runs. Open later with: herdr-app do tab.new --name Swarm --mod swarm --props '${JSON.stringify(props)}'`;
+  return `opened the Swarm panel${pane ? " beside this terminal" : " as a tab"}`;
+}
+
+function cmdProtocol(pos, flags) {
+  const role = pos[0];
+  if (role !== "worker" && role !== "coordinator") throw new Usage("usage: swarm protocol worker|coordinator [--name NAME]");
+  const id = currentSwarm(flags);
+  const meta = id && fs.existsSync(metaPath(id)) ? readMeta(id) : {};
+  return protocolText(role, { name: flags.name, title: meta.title, id });
+}
+
+const HELP = `swarm: a coordinator, parallel workers and a live @mention board on herdr-core terminals
+
+  swarm new "<title>" [--cwd DIR]                 start a swarm; this terminal becomes @coordinator
+  swarm add <name> [--role worker|verifier|monitor] [--model M] [--cwd DIR] -- "<brief>"
+                                                  start a Claude Code worker with its brief
+  swarm post [--as NAME] [--kind KIND] "<text>"   post; @name and @all wake those members
+  swarm board [--since SEQ] [--last N] [--mentions NAME] [--json]
+  swarm members [--json]
+  swarm redeliver                                 retry posts that could not reach a member
+  swarm retire <name> [--reason TEXT]             end a member's terminal
+  swarm done                                      mark the swarm finished
+  swarm ls | swarm open | swarm protocol worker|coordinator | swarm help
+
+The current swarm is the caller's own (hc labels), else --swarm <id> / $SWARM_ID, else the newest live one.
+Files: ${swarmHome()}/<id>/{swarm.json,board.jsonl}`;
+
+function parseArgv(argv) {
+  const pos = [];
+  const flags = {};
+  let rest = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (rest !== null) rest.push(a);
+    else if (a === "--") rest = [];
+    else if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
+      else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[a.slice(2)] = argv[++i];
+      else flags[a.slice(2)] = true;
+    } else pos.push(a);
+  }
+  return { pos, flags, brief: rest ? rest.join(" ").trim() : null };
+}
+
+const COMMANDS = { new: cmdNew, add: cmdAdd, post: cmdPost, redeliver: cmdRedeliver, board: cmdBoard, members: cmdMembers, retire: cmdRetire, done: cmdDone, ls: cmdLs, open: cmdOpen, protocol: cmdProtocol };
+
+function main(argv = process.argv.slice(2)) {
+  const [cmd, ...more] = argv;
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { process.stdout.write(HELP + "\n"); return 0; }
+  const fn = COMMANDS[cmd];
+  if (!fn) { process.stderr.write(`swarm: unknown command "${cmd}"\n\n${HELP}\n`); return 2; }
+  const { pos, flags, brief } = parseArgv(more);
+  try {
+    const out = fn(pos, flags, brief);
+    if (out) process.stdout.write(out + "\n");
+    return 0;
+  } catch (e) {
+    process.stderr.write(`swarm: ${e.message}\n`);
+    return e.exit ?? 1;
+  }
+}
+
+module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState, protocolText, parseArgv, main };
+if (require.main === module) process.exitCode = main();

@@ -1,0 +1,36 @@
+#!/usr/bin/env node
+// A stand-in for hc: logs argv to $FAKE_HC_LOG, answers from $FAKE_HC_STATE.
+"use strict";
+const fs = require("fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_HC_LOG, JSON.stringify(args) + "\n");
+const state = JSON.parse(fs.readFileSync(process.env.FAKE_HC_STATE, "utf8"));
+const save = () => fs.writeFileSync(process.env.FAKE_HC_STATE, JSON.stringify(state));
+const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+const find = (t) => state.terminals.find((x) => x.address === t || x.name === t);
+const [cmd, ...rest] = args;
+const plain = rest.filter((a) => a !== "--json");
+switch (cmd) {
+  case "get": { const t = find(plain[0]); if (!t) { process.stderr.write("no such terminal\n"); process.exit(1); } out(t); break; }
+  case "ls": {
+    const want = [];
+    for (let i = 0; i < plain.length; i++) if (plain[i] === "--label") want.push(plain[++i]);
+    const ts = state.terminals.filter((t) => want.every((kv) => { const [k, v] = kv.split("="); return t.labels?.[k] === v; }));
+    out({ terminals: ts }); break;
+  }
+  case "send": { const t = find(plain[0]); if (!t || (state.sendFail ?? []).includes(t.address)) { process.stderr.write("blocked\n"); process.exit(1); } out({ sent: true }); break; }
+  case "run": {
+    const labels = {}; let name = null, cwd = null;
+    for (let i = 0; i < plain.length; i++) {
+      if (plain[i] === "--label") { const [k, v] = plain[++i].split(/=(.*)/s); labels[k] = v; }
+      else if (plain[i] === "--name") name = plain[++i];
+      else if (plain[i] === "--cwd") cwd = plain[++i];
+    }
+    const address = `t${state.terminals.length + 10}`;
+    state.terminals.push({ address, name, cwd, labels, state: "live", status: { state: "working" }, first_message: { sent: !state.firstMessageFails } });
+    save(); out({ address, name, first_message: { sent: !state.firstMessageFails } }); break;
+  }
+  case "label": { const t = find(plain[0]); if (t) { t.labels ??= {}; for (const kv of plain.slice(1)) { const [k, v] = kv.split(/=(.*)/s); if (v === "") delete t.labels[k]; else t.labels[k] = v; } save(); } out({}); break; }
+  case "kill": case "rm": { const t = find(plain[0]); if (t && cmd === "rm") state.terminals = state.terminals.filter((x) => x !== t); if (t && cmd === "kill") t.state = "finished"; save(); out({}); break; }
+  default: process.stderr.write(`fake hc: unknown ${cmd}\n`); process.exit(1);
+}
