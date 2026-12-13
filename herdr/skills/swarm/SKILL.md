@@ -66,3 +66,5 @@ Retire only members you started, only once their work is integrated: `swarm reti
 
 `swarm protocol coordinator` prints the seven steps; `swarm protocol worker` prints what
 every worker was told.
+
+Roles may run on a virtual harness (Claude Code or Codex on another endpoint and model, see `herdr-harness list`): `swarm add` resolves it from the role, the template's default or the run's `--harness-all`; you never pass endpoint flags yourself.

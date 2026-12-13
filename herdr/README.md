@@ -33,6 +33,8 @@ a live, append-only board you can watch and post to.
   the coordinator in whatever harness you chose. Members launch through herdr-core templates, so
   the first message is typed after the agent is ready, the same way for every harness.
 
+- **Virtual harnesses** — a Harnesses tab where a base harness (Claude Code, Codex) is pointed at a custom API endpoint and models (LiteLLM, OpenRouter, your own gateway). Saved as `~/.herdr/harnesses/<name>.toml`, linked by name from swarm roles, template defaults, a whole swarm run, or a plain agent pane; keys are never stored.
+
 ## Install
 
 Needs the Herdr app with herdr-core (`hc`), Node.js ≥ 18 and [Claude Code](https://claude.com/claude-code).
@@ -183,6 +185,53 @@ machine rather than a chosen subset; Claude resets are not redeemed here because
 Claude's sign-in token; and the readers keep no cache of their own except Claude Code's and
 Codex's, whose Codex parser is a reduced version of t3code's.
 
+## Virtual harnesses
+
+A virtual harness is a saved launch profile: Claude Code (or Codex) run against another endpoint with other models. Open the **Harnesses** tab (palette: Harnesses; `cmd-shift-h` if install.sh found the key free; or "Manage harnesses ↗" in Swarm's Config), press **+ New virtual harness**, fill it in, **Test connection**, **Save**. One TOML file per harness:
+
+```toml
+name = "claude-qwen"
+base = "claude"               # claude | codex (opencode and pi follow once their settings are confirmed)
+version = 1
+
+[endpoint]
+base_url = "http://localhost:4000"
+api_key = { from = "env", name = "LITELLM_KEY" }   # or { from = "keychain", item = "herdr/claude-qwen" } or { from = "none" }
+
+[models]
+main = "qwen3-coder-480b"
+fast = "qwen3-coder-30b"      # optional
+
+[env]
+API_TIMEOUT_MS = "600000"
+```
+
+Linking is by name, resolved when an agent starts, so changing the endpoint once reaches every new member:
+
+| Link | Where | How |
+|---|---|---|
+| Swarm role | role editor → Harness chips (built-in, virtual, "template default") | `swarm config set worker --json '{"harness":"claude-qwen"}'` |
+| Template default | Config → template → "default harness" | `swarm templates set feature-team --json '{"default_harness":"claude-qwen"}'` |
+| One swarm run | New swarm → "Harness for this swarm" | `swarm start "…" --harness-all claude-qwen` |
+| Plain agent pane | Harnesses tab → "Open agent pane with it", or Herdr's agent menu (the harness is added to `programs.json`) | `herdr-harness exec claude-qwen` in any terminal |
+
+Resolution order for a member: swarm override → role harness → template default → built-in claude. The role's model, when set, overrides the harness's main model (`--model` wins over the environment); the fast model always comes from the harness.
+
+What `herdr-harness exec` does: loads the file, resolves the key (an environment variable, or `security find-generic-password -s <item> -w` on macOS / `secret-tool lookup service <item>` on Linux), exports `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` and your extra variables, labels the terminal `harness=<name>`, and replaces itself with `claude` (so Herdr still sees Claude Code). Codex gets `-c model_providers.<name>.base_url/env_key`, `-c model_provider=<name>` and `-m`. The key exists only in that process's environment: not in the file, the command preview (`$LITELLM_KEY`), labels or logs.
+
+```
+herdr-harness list [--json]              built-in and virtual harnesses with status
+herdr-harness show <name> --command      the launch command, keys as $NAME (same as the tab's preview)
+herdr-harness set <name> --json '{…}'    create or update
+herdr-harness test <name>                one request to the main model: status, latency, model
+herdr-harness models <name>              GET /v1/models
+herdr-harness links <name>               roles, templates, swarms and terminals using it (and which are outdated)
+herdr-harness relink <from> <to>         switch every link; rename <old> <new>; duplicate; rm (refused while linked)
+herdr-harness exec <name> -- <flags>     run the base harness on this endpoint
+```
+
+Editing a harness marks running agents that use it **outdated** in the Linked to box; **Restart members** restarts swarm members one at a time on the new settings. Deleting a linked harness is blocked; the dialog lists the links and offers to switch them to another harness first.
+
 ## Where things live
 
 | Path | What |
@@ -225,6 +274,9 @@ Codex's, whose Codex parser is a reduced version of t3code's.
   directory gives each post its own `seq`, so nothing is lost when members post at once.
 - Graph view and per-worker worktrees are not built yet. Workers share the workspace; the
   coordinator splits work by file.
+
+- **Env keys and herdr-core.** Swarm members start under herdr-core, which has its own environment: a key held in `{ from = "env" }` must be visible to `hc`'s daemon (start Herdr from a shell that exports it), or use `{ from = "keychain" }`, which is read at launch regardless. `exec` refuses before starting an agent when the variable is unset or the keychain item is missing.
+- **Claude Code and other logins.** With `ANTHROPIC_AUTH_TOKEN` set, Claude Code uses it instead of the claude.ai login and says so on start; connectors from your claude.ai organization are off in that pane.
 
 ## Developing
 

@@ -157,6 +157,12 @@ the TUI pages were left out. Where the mockup shows dollars, the panel shows "�
   prints what every worker is told.
 - `install.sh` / `uninstall.sh`; `node --test` with a fake `hc` in `fixtures/`.
 
+## Harnesses mod (`mods/harnesses/`)
+
+A second tab, opened with `tab.new {name: "Harnesses", mod: "harnesses"}` (palette entry, Swarm's "Manage harnesses ↗" links, a global key). Left column 300 px: "Harnesses / Shared by Swarm and any agent you start", a Built-in list (claude, codex, pi, opencode, cursor-agent, goose with installed / not found pills from `herdr-harness list --json`), a Virtual list (name, `<base> → <host>`, "N links" or "unused", a pill "never tested" / "failing" / "error"), and "+ New virtual harness". Right: the editor — Name; Based on harness segmented chips (claude, codex; opencode and pi shown as "soon" and not selectable); Base API URL with "sets ANTHROPIC_BASE_URL" under it; API key source chips (env variable / keychain item / none) with the variable or item field and "sets ANTHROPIC_AUTH_TOKEN · never written to config"; Main model with "↻ fetch models" (chips of the endpoint's ids appear under both model fields); Fast model; Extra environment table (variable, value, ×, + Add variable); Command (read-only preview from `herdr-harness preview --json`, debounced 300 ms); Linked to box (`herdr-harness links --json`: roles, templates, swarms, agent panes, each with Open ↗, "outdated" pills and a Restart members button); footer Test connection (+ result "✓ 200 OK · 21 ms · model"), Open agent pane with it (`terminal.open {argv: ["herdr-harness","exec",name], place: "tab"}`), Save (`herdr-harness set`, or `rename` + `set` when the name changed). Header: Duplicate, Delete (confirm; when the CLI refuses because of links, a red box lists them with "Switch them to:" chips → `relink` then `rm`). After every write `setShared("harnesses.rev", Date.now())` so the Swarm mod reloads its config. The mod never reads a key: `test`, `models` and `exec` resolve it inside the CLI.
+
+The Swarm mod's additions: Harness chips in the role editor (built-in, then virtual, then "template default"; a red "missing" pill when the role names a harness that no longer exists), a "default harness:" chip row inside each expanded template, "Harness for this swarm" in New swarm (per role | all on <virtual>) which passes `--harness-all`, and "Manage harnesses ↗" links.
+
 ## Watch out
 
 - `hc ls --json` has no `labels`; only `hc get` does. The roster needs one `get` per member.
