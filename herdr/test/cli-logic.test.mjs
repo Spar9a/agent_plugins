@@ -1,0 +1,55 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState } = require("../bin/swarm.js");
+
+test("mentions at word starts only", () => {
+  assert.deepEqual(mentions('@parser and (@api-tests) "@docs" mail a@b.com /x@y'), ["parser", "api-tests", "docs"]);
+  assert.deepEqual(mentions("@All @all"), ["all"]);
+  assert.deepEqual(mentions("no mentions here"), []);
+});
+
+test("kindOf from first word", () => {
+  assert.equal(kindOf("DONE auth module"), "done");
+  assert.equal(kindOf("Blocked: need key"), "blocked");
+  assert.equal(kindOf("hello DONE"), "note");
+  assert.equal(kindOf("QUESTION @coordinator x"), "question");
+  assert.equal(kindOf("CONTRACT login() changed"), "contract");
+  assert.equal(kindOf("NEED @api the schema"), "need");
+});
+
+test("validName", () => {
+  for (const n of ["parser", "api-tests", "fix_1", "a"]) assert.equal(validName(n), true, n);
+  for (const n of ["All", "you", "coordinator", "1x", "", "a".repeat(33), "with space"]) assert.equal(validName(n), false, n);
+});
+
+test("slug and id", () => {
+  assert.equal(slug("Add unit tests for date utils!!"), "add-unit-tests-for-date");
+  assert.equal(swarmId("Date utils", new Date(2026, 11, 13, 9, 5, 7)), "20261213-090507-date-utils");
+});
+
+test("parseBoard skips bad lines", () => {
+  const r = parseBoard('{"seq":1,"at":1,"from":"a","to":[],"kind":"note","text":"x"}\n{oops\n\n');
+  assert.equal(r.posts.length, 1);
+  assert.equal(r.bad, 1);
+  assert.deepEqual(r.posts[0].delivered, []);
+  assert.deepEqual(r.posts[0].undelivered, []);
+});
+
+test("recipients", () => {
+  const m = [{ name: "coordinator", address: "t1", status: "idle" }, { name: "parser", address: "t2", status: "working" }];
+  assert.deepEqual(recipients({ from: "parser", to: ["all"] }, m).deliver.map((x) => x.address), ["t1"]);
+  const r = recipients({ from: "coordinator", to: ["parser", "ghost", "coordinator"] }, m);
+  assert.deepEqual(r.deliver.map((x) => x.name), ["parser"]);
+  assert.deepEqual(r.skip, ["ghost"]);
+});
+
+test("memberState", () => {
+  assert.equal(memberState("working", true), "active");
+  assert.equal(memberState("blocked", true), "needs_you");
+  assert.equal(memberState("error", true), "needs_you");
+  assert.equal(memberState("idle", true), "standing_by");
+  assert.equal(memberState(undefined, true), "standing_by");
+  assert.equal(memberState("done", false), "retired");
+});
