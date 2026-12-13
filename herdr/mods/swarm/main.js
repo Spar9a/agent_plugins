@@ -8,7 +8,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { terminals, panes, focused, run, theme, props, home, exec, readTextFile, watchFolder, notify, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import * as fs from "fs/promises";
-import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent, harnessChips, branchLine, mergeable, branchColor } from "./logic.js";
+import { parseBoard, groupMembers, filterPosts, colorFor, duration, splitMentions, firstNew, roleRows, swarmStatus, approvalCards, blockedTransitions, rosterFromTemplate, rosterArg, nextCurrent, harnessChips, branchLine, mergeable, branchColor, graphLayout, elbow, NODE_W, NODE_H } from "./logic.js";
 
 const WIDE = 800; // px: a tab's width, where the board and the members column sit side by side
 const SIDE = 380; // px: the members column
@@ -19,6 +19,8 @@ const ACTIVE = new Set(["live", "paused"]);
 const FIELD_VARS = "{name} {objective} {coordinator} {swarm} {title}";
 const fmtTime = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}`; };
 const base = (p) => (p ?? "").split("/").filter(Boolean).pop() ?? "";
+/** The logical (unpanned, unzoomed) position of a card drawn at screen point p. */
+const p0 = (view, _name, p, g) => ({ x: (p.x - g.pan.x) / g.zoom, y: (p.y - g.pan.y) / g.zoom });
 
 export default class Swarm extends View {
   init(_props, cx) {
@@ -28,7 +30,7 @@ export default class Swarm extends View {
     this.current = props()?.swarm ?? null;
     this.board = { posts: [], bad: 0 };
     const firstTab = props()?.tab ?? localStorage.getItem("swarm.tab") ?? "board";
-    this.mainView = firstTab === "new" ? "new" : "board";
+    this.mainView = firstTab === "new" ? "new" : firstTab === "graph" ? "graph" : "board";
     this.tab = firstTab === "new" ? "board" : firstTab;
     this.side = this.tab === "config" || this.tab === "swarms" ? this.tab : "members";
     this.filter = null;
@@ -43,6 +45,7 @@ export default class Swarm extends View {
     this.seenAtOpen = null;
     this.prevStatus = {};
     this.config = { roles: [], harnesses: [], templates: [], loaded: false, error: null };
+    this.graph = { pan: { x: 0, y: 0 }, zoom: 1, pos: {}, drag: null, panning: null, selected: null, size: { width: 0, height: 0 } };
     this.handle = cx.focus_handle();
     const view = props()?.view;
     if (view === "switch") return;
@@ -340,6 +343,10 @@ export default class Swarm extends View {
           .child(div().size(7).rounded(4).bg(t[st.color]).when(meta.status === "live" && groups.active.length > 0, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
           .child(div().text_size(10.5).font_medium().text_color(t[st.color]).child(`${st.word} · ${duration(st.since)}`)))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`${members} member${members === 1 ? "" : "s"} · —`))
+        .when(wide, (el) => el.child(h_flex().gap(2).p(2).rounded(7).bg(t.raised).flex_none()
+          .children([["board", "Board"], ["graph", "Graph"]].map(([v, label]) => div().id(`view-${v}`).px(8).h(20).rounded(5).flex().items_center().text_size(11).cursor_pointer()
+            .bg(this.mainView === v ? t.surface : t.raised + "00").text_color(this.mainView === v ? t.foreground : t.muted).hover((s) => s.text_color(t.foreground))
+            .on_click((_e, cx) => { this.mainView = v; if (v === "graph") this.loadGraph(meta.id); cx.notify(); }).child(label)))))
         .child(div().flex_1())
         .when(this.swarms.length > 1, (el) => el.child(h_flex().gap(2).items_center().child(arrow("prev", "‹", -1)).child(div().text_size(10.5).text_color(t.dim).child(`${idx + 1}/${this.swarms.length}`)).child(arrow("next", "›", 1))))
         .when(active, (el) => el.child(this.button(t, "pause", meta.status === "paused" ? "Resume" : "Pause", "plain", (_e, cx) => this.act(cx, [meta.status === "paused" ? "resume" : "pause", "--swarm", meta.id], { title: meta.status === "paused" ? "Swarm resumed" : "Swarm paused" }), true)))
@@ -351,7 +358,7 @@ export default class Swarm extends View {
         .when(wide, (el) => el.child(this.button(t, "new", "+ New", "plain", (_e, cx) => { this.mainView = "new"; this.form.folder.set_value(this.lastCwd ?? home()); cx.notify(); }, true))))
       .when(Boolean(meta.objective) && meta.objective !== meta.title, (el) => el.child(div().text_size(12).text_color(t.muted).truncate().child(meta.objective)))
       .when(!wide, (el) => el.child(h_flex().pt(2).gap(2).items_center()
-        .child(tab("board", "Board")).child(tab("members", `Members ${members}`)).child(tab("config", "Config")).child(tab("swarms", "Swarms"))
+        .child(tab("board", "Board")).child(tab("graph", "Graph")).child(tab("members", `Members ${members}`)).child(tab("config", "Config")).child(tab("swarms", "Swarms"))
         .child(div().flex_1())
         .child(div().id("new-narrow").text_size(11).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8)).on_click((_e, cx) => { this.mainView = "new"; this.form.folder.set_value(this.lastCwd ?? home()); cx.notify(); }).child("+ New"))));
   }
@@ -500,6 +507,106 @@ export default class Swarm extends View {
           this.act(cx, ["finish", "--swarm", meta.id, "--as", "you", ...(unmerged ? ["--force"] : [])], { title: "Swarm finished" });
         }, true)))
         .when(unmerged > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`${unmerged} branch${unmerged === 1 ? "" : "es"} not merged`))));
+  }
+
+  // ---------------------------------------------------------------- graph (spike: a Fleet-style canvas of one swarm)
+
+  loadGraph(id) {
+    if (this.graph.id === id) return;
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(`swarm.graph.${id}`) ?? "{}"); } catch { saved = {}; }
+    this.graph = { ...this.graph, id, pos: saved.pos ?? {}, pan: saved.pan ?? { x: 0, y: 0 }, zoom: saved.zoom ?? 1, drag: null, panning: null, selected: null };
+  }
+
+  saveGraph() {
+    if (!this.graph.id) return;
+    localStorage.setItem(`swarm.graph.${this.graph.id}`, JSON.stringify({ pos: this.graph.pos, pan: this.graph.pan, zoom: this.graph.zoom }));
+  }
+
+  /** Nodes: the coordinator and every member known to the registry or the terminals, live or retired. */
+  graphNodes(meta, groups) {
+    const live = [...groups.active, ...groups.needs_you, ...groups.standing_by];
+    const byName = new Map();
+    for (const m of live) byName.set(m.name, { ...m, reports_to: meta.members?.[m.name]?.reports_to ?? "coordinator" });
+    for (const m of groups.retired) if (!byName.has(m.name)) byName.set(m.name, { ...m, live: false, reports_to: meta.members?.[m.name]?.reports_to ?? "coordinator" });
+    for (const [name, rec] of Object.entries(meta.members ?? {})) if (!byName.has(name)) byName.set(name, { name, role: rec.role, harness: rec.harness, model: rec.model, live: false, status: null, task: null, reports_to: rec.reports_to ?? "coordinator" });
+    if (!byName.has("coordinator")) byName.set("coordinator", { name: "coordinator", role: "coordinator", live: false, status: null, task: null, reports_to: null });
+    return [...byName.values()];
+  }
+
+  graphView(t, meta, groups) {
+    this.loadGraph(meta.id);
+    const g = this.graph;
+    const z = g.zoom;
+    const nodes = this.graphNodes(meta, groups);
+    const { pos, edges } = graphLayout(nodes, g.pos);
+    const at = (p) => ({ x: g.pan.x + p.x * z, y: g.pan.y + p.y * z });
+    const W = NODE_W * z, H = NODE_H * z;
+    const needs = groups.needs_you.length, running = groups.active.length, standing = groups.standing_by.length;
+    const fit = (_e, cx) => { g.pan = { x: 0, y: 0 }; g.zoom = 1; this.saveGraph(); cx.notify(); };
+    const setZoom = (dz) => (_e, cx) => { g.zoom = Math.min(1.6, Math.max(0.5, Math.round((g.zoom + dz) * 20) / 20)); this.saveGraph(); cx.notify(); };
+    const edgeEls = edges.map(({ from, to }) => {
+      const e = elbow(at(pos[from]), at(pos[to]), W, H);
+      return div().absolute().left(e.left).top(e.top).w(e.width).h(e.height).border_l(1).border_b(1).border_color(t.accent + "66").rounded_bl(10 * z);
+    });
+    const cards = nodes.map((m) => this.graphCard(t, m, meta, at(pos[m.name]), W, H, z));
+    return div().id("graph").relative().flex_1().min_h(0).overflow_hidden().bg(t.background)
+      .on_size_change((size, _cx) => { g.size = size; })
+      .on_mouse_down("left", (e, cx) => { g.panning = { start: e.position, orig: { ...g.pan } }; g.selected = null; cx.notify(); })
+      .on_window_mouse_move((e, cx) => {
+        if (g.drag) { const d = g.drag; const dx = (e.position.x - d.start.x) / z, dy = (e.position.y - d.start.y) / z; if (Math.abs(dx) + Math.abs(dy) > 3) d.moved = true; g.pos[d.name] = { x: d.orig.x + dx, y: d.orig.y + dy }; cx.notify(); }
+        else if (g.panning) { const p = g.panning; g.pan = { x: p.orig.x + (e.position.x - p.start.x), y: p.orig.y + (e.position.y - p.start.y) }; cx.notify(); }
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (g.drag) { if (!g.drag.moved) { g.selected = g.selected === g.drag.name ? null : g.drag.name; } else this.saveGraph(); g.drag = null; cx.notify(); }
+        if (g.panning) { g.panning = null; this.saveGraph(); cx.notify(); }
+      })
+      .on_scroll_wheel((e, cx) => { g.pan = { x: g.pan.x + e.delta.x, y: g.pan.y + e.delta.y }; cx.notify(); })
+      .on_pinch((e, cx) => { g.zoom = Math.min(1.6, Math.max(0.5, g.zoom * (1 + e.delta))); cx.notify(); })
+      .children(edgeEls)
+      .children(cards)
+      .child(h_flex().absolute().left(14).bottom(12).h(30).px(10).gap(10).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border).text_size(11.5)
+        .child(div().text_color(t.working).child(`${running} running`))
+        .when(needs > 0, (el) => el.child(div().text_color(t.blocked).font_medium().child(`${needs} need${needs === 1 ? "s" : ""} input`)))
+        .child(div().text_color(t.dim).child(`${standing} standing by · ${nodes.filter((n) => !n.live).length} retired`)))
+      .child(h_flex().absolute().right(14).bottom(12).h(30).px(4).gap(2).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(this.button(t, "zoom-out", "−", "plain", setZoom(-0.1), true))
+        .child(div().w(42).text_center().text_size(11).text_color(t.muted).child(`${Math.round(z * 100)}%`))
+        .child(this.button(t, "zoom-in", "+", "plain", setZoom(0.1), true))
+        .child(this.button(t, "zoom-fit", "⤢", "plain", fit, true)))
+      .when(nodes.length <= 1, (el) => el.child(div().absolute().left(32).top(32 + NODE_H + 24).text_size(12).text_color(t.dim).child("Members appear here as the coordinator adds them. Drag cards to arrange, scroll to pan, pinch or ± to zoom.")));
+  }
+
+  graphCard(t, m, meta, p, W, H, z) {
+    const g = this.graph;
+    const on = g.selected === m.name;
+    const word = m.live ? WORDS[m.status] ?? m.status ?? "starting" : "retired";
+    const color = m.live ? t[STATUS_COLOR[m.status]] ?? t.dim : t.dim;
+    const b = this.branchOf(m.name);
+    const active = ACTIVE.has(meta.status);
+    const fs = (n) => n * z;
+    const actions = h_flex().gap(4).items_center().pt(fs(4))
+      .when(m.live, (el) => el.child(this.button(t, `g-open-${m.name}`, "Open", "plain", (_e, cx) => { this.open(m); cx.notify(); }, true)))
+      .child(this.button(t, `g-msg-${m.name}`, "Message", "plain", (_e, cx) => { this.input.set_value(`@${m.name} `); this.mainView = "board"; this.tab = "board"; cx.timer.after(50, () => this.input.focus()); cx.notify(); }, true))
+      .when(active && mergeable(b), (el) => el.child(this.button(t, `g-merge-${m.name}`, "Merge", "accent", (_e, cx) => this.act(cx, ["merge", "--swarm", meta.id, m.name, "--as", "you"], { title: `Merge @${m.name}` }), true)))
+      .when(active && m.live && m.status === "blocked", (el) => el.child(this.button(t, `g-approve-${m.name}`, "Approve", "accent", (_e, cx) => this.act(cx, ["approve", "--swarm", meta.id, m.name], { title: `@${m.name}` }), true)));
+    return v_flex().id(`g-${m.name}`).absolute().left(p.x).top(p.y).w(W).min_h(H).px(fs(12)).py(fs(10)).gap(fs(3)).rounded(fs(12)).cursor_pointer()
+      .bg(t.surface).border_1().border_color(on ? t.accent : m.status === "blocked" ? t.blocked + "99" : m.status === "working" ? t.working + "66" : t.border)
+      .shadow_md()
+      .on_mouse_down("left", (e, cx) => { g.drag = { name: m.name, start: e.position, orig: { ...(g.pos[m.name] ?? p0(this, m.name, p, g)) }, moved: false }; cx.stop_propagation(); })
+      .child(h_flex().gap(fs(6)).items_center()
+        .child(div().size(fs(7)).rounded(fs(4)).bg(color).when(m.status === "working", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
+        .child(div().text_size(fs(11)).font_medium().text_color(color).child(word))
+        .child(div().flex_1())
+        .when(m.role !== "worker", (el) => el.child(this.pill(t, m.role, m.role === "coordinator" ? t.accent : t.muted)))
+        .child(div().id(`g-peek-${m.name}`).text_size(fs(12)).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.open(m); }).child("↗")))
+      .child(div().text_size(fs(13.5)).font_semibold().truncate().text_color(m.live ? t.foreground : t.dim).child(`@${m.name}`))
+      .child(div().text_size(fs(11.5)).text_color(t.muted).truncate().child(m.task || (m.live ? "—" : `retired${m.reason ? `: ${m.reason}` : ""}`)))
+      .child(h_flex().pt(fs(4)).gap(fs(6)).items_center().border_t(1).border_color(t.border)
+        .child(div().text_size(fs(10.5)).text_color(t.dim).truncate().child([m.harness, m.model].filter(Boolean).join(" · ") || "—"))
+        .child(div().flex_1())
+        .when(Boolean(branchLine(b)), (el) => el.child(div().text_size(fs(10.5)).text_color(t[branchColor(b)]).child(branchLine(b)))))
+      .when(on, (el) => el.child(actions));
   }
 
   // ---------------------------------------------------------------- swarms
@@ -856,7 +963,7 @@ export default class Swarm extends View {
     const groups = meta ? groupMembers(terminals(), meta.retired ?? [], meta.id) : { active: [], needs_you: [], standing_by: [], retired: [] };
     if (meta) this.watchBlocked(meta, groups);
     const showNew = this.mainView === "new" || !meta;
-    const main = showNew ? v_flex().flex_1().min_h(0).when(!meta, (el) => el.child(this.empty(t))).child(this.newSwarmView(t)) : this.boardView(t, meta, groups);
+    const main = showNew ? v_flex().flex_1().min_h(0).when(!meta, (el) => el.child(this.empty(t))).child(this.newSwarmView(t)) : this.mainView === "graph" ? this.graphView(t, meta, groups) : this.boardView(t, meta, groups);
     if (wide) {
       return root
         .when(Boolean(meta), (el) => el.child(this.header(t, meta, groups, true)))
@@ -866,7 +973,7 @@ export default class Swarm extends View {
           .child(v_flex().w(SIDE).h_full().flex_none().min_h(0).child(this.sideTabs(t, meta, groups)).child(this.sideBody(t, meta, groups))));
     }
     if (showNew) return root.when(Boolean(meta), (el) => el.child(this.header(t, meta, groups, false))).child(main);
-    const body = this.tab === "members" ? this.membersView(t, meta, groups) : this.tab === "config" ? this.configView(t) : this.tab === "swarms" ? this.swarmsView(t) : this.boardView(t, meta, groups);
+    const body = this.tab === "members" ? this.membersView(t, meta, groups) : this.tab === "config" ? this.configView(t) : this.tab === "swarms" ? this.swarmsView(t) : this.tab === "graph" ? this.graphView(t, meta, groups) : this.boardView(t, meta, groups);
     return root.child(this.header(t, meta, groups, false))
       .when(this.tab === "members" && ACTIVE.has(meta.status), (el) => el.child(h_flex().px(8).h(34).items_center().border_b(1).border_color(t.border).child(div().flex_1()).child(this.button(t, "add-member-n", "+ Add member", "plain", () => openOverlay({ mod: "swarm", kind: "dialog", width: 560, height: 520, props: { view: "add", swarm: meta.id } }), true))))
       .child(body);

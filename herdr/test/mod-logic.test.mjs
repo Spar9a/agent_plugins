@@ -175,3 +175,19 @@ test("branchLine and mergeable summarise a member's branch state", () => {
   assert.equal(mergeable(undefined), false);
   assert.deepEqual([branchColor({ merged: true, dirty: false }), branchColor({ merged: false, ahead: 1 }), branchColor({ merged: true, dirty: true })], ["done", "working", "blocked"]);
 });
+
+import { graphLayout, elbow, NODE_H } from "../mods/swarm/logic.js";
+
+test("graphLayout hangs members under their reports_to parent, indented per depth; saved positions win", () => {
+  const nodes = [{ name: "coordinator" }, { name: "w1", reports_to: "coordinator" }, { name: "v1", reports_to: "w1" }, { name: "w2", reports_to: "ghost" }];
+  const { pos, edges } = graphLayout(nodes, { w2: { x: 500, y: 500 } });
+  assert.deepEqual(pos.coordinator, { x: 32, y: 28 });
+  assert.deepEqual(pos.w1, { x: 88, y: 28 + NODE_H + 18 });
+  assert.deepEqual(pos.v1, { x: 144, y: 28 + 2 * (NODE_H + 18) });
+  assert.deepEqual(pos.w2, { x: 500, y: 500 });
+  assert.deepEqual(edges, [{ from: "coordinator", to: "w1" }, { from: "coordinator", to: "w2" }, { from: "w1", to: "v1" }]);
+  const e = elbow(pos.coordinator, pos.w1);
+  assert.deepEqual([e.left, e.top, e.width], [54, 28 + NODE_H, 88 - 54]);
+  assert.equal(e.height, pos.w1.y + NODE_H / 2 - (28 + NODE_H));
+  assert.equal(graphLayout([]).edges.length, 0);
+});

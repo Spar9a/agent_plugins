@@ -180,3 +180,41 @@ export const mergeable = (b) => Boolean(b && !b.missing && (b.ahead ?? 0) > 0 &&
 
 /** Theme color key for the branch line. */
 export const branchColor = (b) => (!b ? "dim" : b.dirty ? "blocked" : b.merged ? "done" : "working");
+
+// ---------------------------------------------------------------- graph view (spike)
+
+export const NODE_W = 236;
+export const NODE_H = 92;
+
+/** Tree positions for the graph: the coordinator top-left, members hanging below their reports_to
+ *  parent, each depth indented. `saved` positions (dragged by hand) win. */
+export function graphLayout(nodes, saved = {}, { x0 = 32, y0 = 28, indent = 56, gapY = 18 } = {}) {
+  const byName = new Map(nodes.map((n) => [n.name, n]));
+  const children = new Map();
+  for (const n of nodes) {
+    const parent = n.name === "coordinator" ? null : byName.has(n.reports_to) && n.reports_to !== n.name ? n.reports_to : "coordinator";
+    if (parent) children.set(parent, [...(children.get(parent) ?? []), n.name]);
+  }
+  const pos = {};
+  let y = y0;
+  const place = (name, depth) => {
+    pos[name] = saved[name] ?? { x: x0 + depth * indent, y };
+    y += NODE_H + gapY;
+    for (const c of children.get(name) ?? []) place(c, depth + 1);
+  };
+  if (byName.has("coordinator")) place("coordinator", 0);
+  for (const n of nodes) if (!pos[n.name]) place(n.name, 1);
+  const edges = [];
+  for (const [parent, kids] of children) for (const k of kids) if (pos[parent] && pos[k]) edges.push({ from: parent, to: k });
+  return { pos, edges };
+}
+
+/** The elbow connector from a parent's bottom-left to a child's left edge: an L with a rounded corner. */
+export function elbow(from, to, w = NODE_W, h = NODE_H) {
+  const x = from.x + 22;
+  const top = from.y + h;
+  const yMid = to.y + h / 2;
+  const left = Math.min(x, to.x);
+  const width = Math.max(8, to.x - x);
+  return { left, top, width, height: Math.max(8, yMid - top), flipped: yMid < top };
+}
