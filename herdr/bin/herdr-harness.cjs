@@ -610,12 +610,8 @@ function resolveSecret(ref) {
     if (v == null || v === "") throw new Failure(`${ref.name} is not set in this environment; export it (Herdr's agents inherit herdr-core's environment) or switch the key source to keychain`);
     return v;
   }
-  const cmd = process.env.HARNESS_KEYCHAIN_CMD
-    ? process.env.HARNESS_KEYCHAIN_CMD.split(" ")
-    : process.platform === "darwin" ? ["security"] : ["secret-tool"];
-  const args = process.platform === "darwin" || process.env.HARNESS_KEYCHAIN_CMD ? ["find-generic-password", "-s", ref.item, "-w"] : ["lookup", "service", ref.item];
-  const r = spawnSync(cmd[0], [...cmd.slice(1), ...args], { encoding: "utf8" });
-  if (r.error || r.status !== 0 || !r.stdout.trim()) throw new Failure(`keychain item ${ref.item} not found or access denied (${r.error ? r.error.message : `exit ${r.status}`}); add it with: security add-generic-password -s '${ref.item}' -a herdr -w; or switch the key source to { from = "env", name = "VAR" }`);
+  const r = macLike() ? keychain(["find-generic-password", "-s", ref.item, "-w"]) : keychain(["lookup", "service", ref.item]);
+  if (r.error || r.status !== 0 || !r.stdout.trim()) throw new Failure(`keychain item ${ref.item} not found or access denied (${r.error ? r.error.message : `exit ${r.status}`}); store it with: herdr-harness key set ${shellQuote(ref.item)}; or switch the key source to { from = "env", name = "VAR" }`);
   return r.stdout.replace(/\r?\n$/, "");
 }
 
@@ -635,6 +631,60 @@ function cmdExec(pos, flags) {
   if (typeof process.execve === "function") { process.execve(bin, [bin, ...plan.args], env); return null; }
   const r = spawnSync(bin, plan.args, { stdio: "inherit", env });
   process.exit(r.status ?? 1);
+}
+
+// ---------------------------------------------------------------- key: the keychain item behind { from = "keychain" }
+
+const keychainTool = () => (process.env.HARNESS_KEYCHAIN_CMD ? process.env.HARNESS_KEYCHAIN_CMD.split(" ") : process.platform === "darwin" ? ["security"] : ["secret-tool"]);
+const macLike = () => process.platform === "darwin" || Boolean(process.env.HARNESS_KEYCHAIN_CMD);
+const keyHowTo = (item) => macLike()
+  ? `security add-generic-password -a "$USER" -s ${shellQuote(item)} -w    # prompts for the key, nothing lands in your history`
+  : `secret-tool store --label=${shellQuote(item)} service ${shellQuote(item)}    # prompts for the key`;
+
+/** Runs the platform keychain tool; stdout/stderr captured, never echoed unless asked. */
+function keychain(args, input) {
+  const [bin, ...pre] = keychainTool();
+  return spawnSync(bin, [...pre, ...args], { encoding: "utf8", input });
+}
+
+function cmdKey(pos, flags) {
+  const [sub, item] = pos;
+  if (!sub || !item || !["status", "set", "rm"].includes(sub)) throw new Usage(`usage: herdr-harness key status|set|rm <item> [--json] [--stdin]\n  the keychain item a harness names in api_key = { from = "keychain", item = "<item>" }\n  by hand: ${keyHowTo(item ?? "<item>")}`);
+  if (!ONE_LINE(item) || !item.trim()) throw new Usage("the keychain item must be a single non-empty line");
+  if (sub === "status") {
+    const r = macLike() ? keychain(["find-generic-password", "-s", item]) : keychain(["lookup", "service", item]);
+    const found = !r.error && r.status === 0;
+    const out = { item, found, tool: keychainTool()[0], howto: keyHowTo(item) };
+    if (flags.json) return JSON.stringify(out);
+    return found ? `${item}: found in the keychain` : `${item}: not in the keychain. Store it with: herdr-harness key set ${shellQuote(item)}\n  or by hand: ${keyHowTo(item)}`;
+  }
+  if (sub === "rm") {
+    const r = macLike() ? keychain(["delete-generic-password", "-s", item]) : keychain(["clear", "service", item]);
+    if (r.error || r.status !== 0) throw new Failure(`could not remove ${item} from the keychain (${r.error ? r.error.message : `exit ${r.status}`})`);
+    return `${item}: removed from the keychain`;
+  }
+  // set: the value comes from stdin (--stdin, or a pipe) or a no-echo prompt on a terminal; never from argv.
+  let secret;
+  if (flags.stdin || !process.stdin.isTTY) secret = fs.readFileSync(0, "utf8");
+  else secret = promptHidden(`Key for ${item}: `);
+  secret = String(secret).replace(/\r?\n$/, "");
+  if (!secret.trim()) throw new Usage("empty key; nothing stored");
+  if (/[\r\n]/.test(secret)) throw new Usage("the key must be a single line");
+  const r = macLike() ? keychain(["add-generic-password", "-a", "herdr", "-s", item, "-w", secret, "-U"]) : keychain(["store", `--label=${item}`, "service", item], secret + "\n");
+  if (r.error || r.status !== 0) throw new Failure(`could not store ${item} in the keychain (${r.error ? r.error.message : `exit ${r.status}: ${r.stderr.trim()}`})`);
+  return `${item}: stored in the keychain (${keychainTool()[0]}); harnesses with api_key = { from = "keychain", item = "${item}" } read it at launch`;
+}
+
+/** Reads one line from the terminal without echo (stty -echo), like `read -s`. */
+function promptHidden(label) {
+  process.stderr.write(label);
+  try { spawnSync("stty", ["-echo"], { stdio: "inherit" }); } catch { /* no stty */ }
+  let line = "";
+  const buf = Buffer.alloc(1);
+  try {
+    for (;;) { const n = fs.readSync(0, buf, 0, 1, null); if (!n || buf[0] === 10 || buf[0] === 13) break; line += buf.toString("utf8", 0, 1); }
+  } finally { try { spawnSync("stty", ["echo"], { stdio: "inherit" }); } catch { /* no stty */ } process.stderr.write("\n"); }
+  return line;
 }
 
 // ---------------------------------------------------------------- test and models
@@ -792,11 +842,12 @@ const HELP = `herdr-harness — virtual harnesses: a base harness (claude, codex
   test <name|--json draft> [--json]  one minimal request to the main model
   models <name|--json draft> [--json]  the endpoint's model list
   layout add-button|rm-button --layout <file>  a Harnesses button in a personal layout's sidebar footer
+  key status|set|rm <item> [--json] [--stdin]  the keychain item behind api_key = { from = "keychain" } (set prompts, or reads stdin)
 
 Files: ${harnessesHome()}/<name>.toml (HERDR_HARNESSES_HOME overrides). Keys are never stored:
 api_key = { from = "env", name = "VAR" } | { from = "keychain", item = "service" } | { from = "none" }.`;
 
-const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, exec: cmdExec, test: cmdTest, models: cmdModels, layout: cmdLayout, help: () => HELP };
+const COMMANDS = { list: cmdList, ls: cmdList, show: cmdShow, preview: cmdPreview, set: cmdSet, duplicate: cmdDuplicate, rm: cmdRm, remove: cmdRm, links: cmdLinks, relink: cmdRelink, rename: cmdRename, exec: cmdExec, test: cmdTest, models: cmdModels, layout: cmdLayout, key: cmdKey, help: () => HELP };
 
 function main(argv = process.argv.slice(2)) {
   const { pos, flags } = parseArgv(argv);

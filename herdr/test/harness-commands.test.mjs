@@ -482,3 +482,31 @@ test("test: a 404 on /v1/messages explains the Anthropic-compatible prefix, nami
   assert.equal(anthropicBaseHint("https://api.moonshot.ai/v1"), "https://api.moonshot.ai/anthropic");
   assert.equal(anthropicBaseHint("http://localhost:4000/v1"), null);
 });
+
+// ---------------------------------------------------------------- key: keychain management
+
+test("key status / set --stdin / rm round-trip through the keychain, never printing the secret", () => {
+  const stateFile = path.join(tmp, "keychain.json"); fs.writeFileSync(stateFile, "{}");
+  const env = { HARNESS_KEYCHAIN_CMD: `${process.execPath} ${FAKE_SECURITY}`, FAKE_SECURITY_STATE: stateFile };
+  let s = JSON.parse(run(["key", "status", "z-ai-coding", "--json"], env).stdout);
+  assert.deepEqual([s.item, s.found], ["z-ai-coding", false]);
+  assert.match(run(["key", "status", "z-ai-coding"], env).stdout, /not in the keychain/);
+  const r = spawnSync(process.execPath, [CLI, "key", "set", "z-ai-coding", "--stdin"], { encoding: "utf8", input: "s3cret-value\n", env: { ...process.env, HERDR_HARNESSES_HOME: hhome, HERDR_APP_HOME: apphome, ...env } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stdout.includes("s3cret") && !r.stderr.includes("s3cret"));
+  assert.match(r.stdout, /stored/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")), { "z-ai-coding": "s3cret-value" });
+  s = JSON.parse(run(["key", "status", "z-ai-coding", "--json"], env).stdout);
+  assert.equal(s.found, true); assert.ok(!JSON.stringify(s).includes("s3cret"));
+  // exec reads what key set stored
+  set({ ...EXAMPLE, endpoint: { base_url: "http://localhost:4000", api_key: { from: "keychain", item: "z-ai-coding" } } });
+  const e = run(["exec", "claude-qwen"], { ...execEnv(), ...env });
+  assert.match(e.stdout, /^ANTHROPIC_AUTH_TOKEN=s3cret-value$/m);
+  assert.match(run(["key", "rm", "z-ai-coding"], env).stdout, /removed/);
+  assert.equal(JSON.parse(run(["key", "status", "z-ai-coding", "--json"], env).stdout).found, false);
+  assert.equal(run(["key", "rm", "z-ai-coding"], env).status, 1);
+  const empty = spawnSync(process.execPath, [CLI, "key", "set", "z-ai-coding", "--stdin"], { encoding: "utf8", input: "\n", env: { ...process.env, ...env } });
+  assert.equal(empty.status, 2); assert.match(empty.stderr, /empty/);
+  assert.equal(run(["key", "status"]).status, 2);
+  assert.match(run(["key", "status", "z-ai-coding"], env).stdout, /security add-generic-password -a "\$USER" -s z-ai-coding -w/);
+});

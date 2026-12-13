@@ -4,11 +4,12 @@
 // it is linked (swarm roles, templates, running swarms, agent panes) and opens an agent with it.
 // Every write goes through the CLI; the mod never sees an API key. Opened with
 // tab.new {name: "Harnesses", mod: "harnesses"}; props: { harness?: name } preselects one;
-// { view: "button" } is the sidebar footer button that opens (or focuses) the tab.
+// { view: "button" } is the sidebar footer button that opens (or focuses) the tab; { view: "key", item }
+// is the Store key dialog (writes the keychain item with the platform's keychain tool).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { run, theme, props, home, exec, watchFolder, notify, setShared, checking, panes } from "herdr";
+import { run, theme, props, home, exec, watchFolder, notify, setShared, shared, checking, panes, openOverlay, closeOverlay } from "herdr";
 import { BASES, varsFor, listRows, linkLines, draftFromHarness, draftToJson, emptyDraft, hostOf } from "./logic.js";
 
 const LEFT = 300; // px: the list column, as in the design's artboard D
@@ -30,7 +31,9 @@ export default class Harnesses extends View {
     this.confirm = null;
     this.blocked = null; // { lines, options } while a linked harness is being deleted
     this.busy = false;
+    this.keyStatus = { item: null, found: null, checking: false, howto: "" };
     this.scroll = ScrollHandle.new();
+    if (props()?.view === "key") { this.initKeyDialog(cx); return; }
     if (checking() || props()?.view === "button") return;
     cx.spawn(async (cx) => { await this.load(); if (this.selected && this.selected !== "__new__") this.select(cx, this.selected); cx.notify(); });
     cx.spawn(async (cx) => {
@@ -127,6 +130,7 @@ export default class Harnesses extends View {
     const token = ++this.preview.token;
     cx.timer.after(delay, (cx) => {
       if (token !== this.preview.token || !this.draft) return;
+      this.checkKey(cx);
       cx.spawn(async (cx) => {
         try {
           const r = await this.cli(["preview", "--json", JSON.stringify(this.draftJson())]);
@@ -137,6 +141,80 @@ export default class Harnesses extends View {
         cx.notify();
       });
     });
+  }
+
+  /** Is the keychain item there? Asked of the CLI (never the value), when the key source is the keychain. */
+  checkKey(cx) {
+    const d = this.draft;
+    if (!d || d.keyFrom !== "keychain") return;
+    const item = d.keyItem.value().trim();
+    if (!item) { this.keyStatus = { item: null, found: null, checking: false, howto: "" }; return; }
+    if (this.keyStatus.item === item && this.keyStatus.found !== null && !this.keyStatus.stale) return;
+    this.keyStatus = { item, found: null, checking: true, howto: "", stale: false };
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.cli(["key", "status", item, "--json"]);
+        const st = r.code === 0 ? JSON.parse(r.stdout) : { found: false, howto: "" };
+        if (this.draft && this.draft.keyItem.value().trim() === item) this.keyStatus = { item, found: Boolean(st.found), checking: false, howto: st.howto ?? "" };
+      } catch { this.keyStatus = { item, found: false, checking: false, howto: "" }; }
+      cx.notify();
+    });
+  }
+
+  removeKey(cx) {
+    const item = this.draft?.keyItem.value().trim();
+    if (!item || this.busy) return;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try { const r = await this.cli(["key", "rm", item]); notify({ title: r.code === 0 ? "Key removed" : "Key not removed", body: (r.stdout || r.stderr).replace(/^herdr-harness: /, "").trim(), level: r.code === 0 ? "success" : "error" }); }
+      catch (e) { notify({ title: "Key not removed", body: String(e.message ?? e), level: "error" }); }
+      this.busy = false; this.keyStatus.stale = true; this.checkKey(cx); cx.notify();
+    });
+  }
+
+  // ---------------------------------------------------------------- Store key dialog (its own mod copy)
+
+  initKeyDialog(cx) {
+    this.key = { item: props()?.item ?? "", value: InputState.new({ placeholder: "paste the API key" }), busy: false, error: null };
+    this.key.value.set_masked(true);
+    this.key.value.on("change", (_e, cx) => cx.notify());
+    this.key.value.on("submit", (_e, cx) => this.storeKey(cx));
+    cx.timer.after(50, () => this.key?.value.focus());
+  }
+
+  /** Writes the item with the platform's keychain tool: the value goes to that one process and nowhere else. */
+  storeKey(cx) {
+    const k = this.key;
+    const value = k.value.value();
+    if (!value.trim() || k.busy) return;
+    if (/[\r\n]/.test(value)) { k.error = "the key must be a single line"; cx.notify(); return; }
+    k.busy = true; k.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("security", ["add-generic-password", "-a", "herdr", "-s", k.item, "-w", value, "-U"]);
+        if (r.code !== 0) throw new Error(r.stderr.trim() || `security exited ${r.code}`);
+        k.value.set_value("");
+        notify({ title: "Key stored", body: `${k.item} is in your login keychain`, level: "success" });
+        setShared("harnesses.key", Date.now());
+        closeOverlay(props().overlay);
+      } catch (e) { k.error = String(e.message ?? e); }
+      k.busy = false; cx.notify();
+    });
+  }
+
+  keyDialog(t) {
+    const k = this.key;
+    const cmd = `security add-generic-password -a "$USER" -s ${k.item} -w`;
+    return v_flex().size_full().bg(t.surface).text_color(t.foreground).px(18).py(16).gap(12)
+      .child(div().text_size(15).font_semibold().child(`Store key for ${k.item}`))
+      .child(div().text_size(12).text_color(t.muted).child("Saved in your login keychain under this service name. The harness reads it at launch; it is never written to a config file, a preview or a log."))
+      .child(this.field(t, "API key", this.textInput(t, k.value)))
+      .when(Boolean(k.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(k.error)))
+      .child(div().text_size(10.5).text_color(t.dim).child(`Prefer the terminal? Run this and type the key when asked: ${cmd}`))
+      .child(div().flex_1())
+      .child(h_flex().gap(8).items_center().child(div().flex_1())
+        .child(this.button(t, "key-cancel", "Cancel", "plain", () => closeOverlay(props().overlay)))
+        .child(this.button(t, "key-store", k.busy ? "…" : "Store", k.value.value().trim() ? "primary" : "plain", (_e, cx) => this.storeKey(cx))));
   }
 
   async afterWrite(cx) {
@@ -351,7 +429,7 @@ export default class Harnesses extends View {
       .child(this.field(t, "API key", v_flex().gap(6)
         .child(h_flex().gap(4).children(KEY_SOURCES.map(([k, label]) => this.chip(t, `key-${k}`, label, d.keyFrom === k, setKey(k)))))
         .when(d.keyFrom === "env", (el) => el.child(this.textInput(t, d.keyName)))
-        .when(d.keyFrom === "keychain", (el) => el.child(this.textInput(t, d.keyItem))), d.keyFrom === "keychain" ? `${vars.api_key} · read at launch with security find-generic-password` : d.keyFrom === "none" && d.base === "claude" ? "no key of its own: Claude Code's own login (or an inherited ANTHROPIC_API_KEY) is sent to this endpoint" : vars.api_key))
+        .when(d.keyFrom === "keychain", (el) => el.child(this.textInput(t, d.keyItem)).child(this.keychainRow(t))), d.keyFrom === "keychain" ? `${vars.api_key} · read at launch with security find-generic-password` : d.keyFrom === "none" && d.base === "claude" ? "no key of its own: Claude Code's own login (or an inherited ANTHROPIC_API_KEY) is sent to this endpoint" : vars.api_key))
       .child(this.field(t, "Main model", v_flex().gap(2).child(h_flex().gap(8).items_center().child(this.textInput(t, d.main).flex_1())
         .child(this.button(t, "fetch", this.models.busy ? "fetching…" : this.models.list.length ? `↻ fetch · ${this.models.list.length} found` : "↻ fetch models", "plain", (_e, cx) => this.fetchModels(cx), true)))
         .when(Boolean(this.models.error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(this.models.error)))
@@ -369,6 +447,21 @@ export default class Harnesses extends View {
         .child(div().flex_1())
         .when(Boolean(d.saved), (el) => el.child(this.button(t, "open", "Open agent pane with it", "plain", () => this.openPane())))
         .child(this.button(t, "save", this.busy ? "…" : "Save", name && d.base_url.value().trim() && d.main.value().trim() ? "primary" : "plain", (_e, cx) => this.save(cx))));
+  }
+
+  /** Under the keychain item: is it there, store/replace it, remove it, and the terminal command. */
+  keychainRow(t) {
+    const item = this.draft.keyItem.value().trim();
+    const ks = this.keyStatus;
+    const known = item && ks.item === item && !ks.checking && ks.found !== null;
+    const status = !item ? "name the keychain service to use" : ks.checking || !known ? "checking the keychain…" : ks.found ? "found in your login keychain" : "not in the keychain yet";
+    const color = !item || !known ? t.dim : ks.found ? t.done : t.working;
+    return v_flex().gap(6)
+      .child(h_flex().gap(8).items_center().flex_wrap()
+        .child(this.pill(t, status, color))
+        .when(Boolean(item), (el) => el.child(this.button(t, "key-store", known && ks.found ? "Replace key…" : "Store key…", "plain", () => openOverlay({ mod: "harnesses", kind: "dialog", width: 520, height: 300, props: { view: "key", item } }), true)))
+        .when(Boolean(item) && known && ks.found, (el) => el.child(this.button(t, "key-rm", this.confirm === "key-rm" ? "Confirm remove" : "Remove key", "danger", (_e, cx) => { if (this.confirm !== "key-rm") { this.confirm = "key-rm"; cx.notify(); return; } this.confirm = null; this.removeKey(cx); }, true))))
+      .when(Boolean(item), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`By hand: security add-generic-password -a "$USER" -s ${item} -w   (prompts for the key; -U replaces an existing one)`)));
   }
 
   linksBox(t) {
@@ -415,6 +508,9 @@ export default class Harnesses extends View {
   render(_cx) {
     const t = theme();
     if (props()?.view === "button") return this.launcher(t);
+    if (props()?.view === "key") return this.keyDialog(t);
+    const keyRev = shared("harnesses.key");
+    if (keyRev && keyRev !== this.keyRev) { this.keyRev = keyRev; this.keyStatus.stale = true; this.checkKey(_cx); }
     return h_flex().id("root").size_full().min_h(0).items_start().bg(t.surface).text_color(t.foreground)
       .child(this.listView(t))
       .child(this.editor(t));

@@ -228,7 +228,17 @@ herdr-harness models <name>              GET /v1/models
 herdr-harness links <name>               roles, templates, swarms and terminals using it (and which are outdated)
 herdr-harness relink <from> <to>         switch every link; rename <old> <new>; duplicate; rm (refused while linked)
 herdr-harness exec <name> -- <flags>     run the base harness on this endpoint
+herdr-harness key status|set|rm <item>   the keychain item behind { from = "keychain" }; set prompts (or reads stdin)
 ```
+
+**Keys in the keychain.** Pick "keychain item" in the editor and name the service (for example `z-ai-coding`). The row under it says whether the item exists and offers **Store key…** (a masked field; the value goes to macOS `security add-generic-password` and nowhere else), **Replace key…** and **Remove key**. By hand, either of these stores it, prompting for the key so nothing lands in your shell history:
+
+```
+herdr-harness key set z-ai-coding
+security add-generic-password -a "$USER" -s z-ai-coding -w     # -U replaces an existing item
+```
+
+The harness reads it at launch with `security find-generic-password -s <item> -w` (Linux: `secret-tool lookup service <item>`), so the account you stored it under does not matter.
 
 Editing a harness marks running agents that use it **outdated** in the Linked to box; **Restart members** restarts swarm members one at a time on the new settings. Deleting a linked harness is blocked; the dialog lists the links and offers to switch them to another harness first.
 
