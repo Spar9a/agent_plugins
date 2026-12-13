@@ -10,11 +10,14 @@ const path = require("path");
 const os = require("os");
 const zlib = require("zlib");
 const { spawn } = require("child_process");
+const crypto = require("crypto");
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
 const WINDOW_DAYS = [1, 7, 30, 90];
-const PROVIDERS = ["claude", "codex"];
+// t3code's order. claude and codex are read here; the rest live in usage-providers/.
+const PROVIDERS = ["codex", "claude", "grok", "cursor", "opencode", "antigravity", "pi", "muse"];
+const LABELS = { codex: "Codex", claude: "Claude Code" };
 const PRICES_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const PRICES_MAX_AGE = DAY;
 const CACHE_VERSION = 1;
@@ -95,11 +98,20 @@ function parseRateTable(doc) {
   return table;
 }
 
+/** { model: { mapTo } } entries: usage of a model counts as the model it maps to. */
+function aliasMap(overrides) {
+  const map = new Map();
+  for (const [model, p] of Object.entries(overrides ?? {})) {
+    if (typeof p?.mapTo === "string" && p.mapTo.trim() && p.mapTo.trim() !== model.trim()) map.set(model.trim().toLowerCase(), p.mapTo.trim());
+  }
+  return map;
+}
+
 /** { model: { input, output, cacheRead?, cacheWrite? } } in USD per million tokens -> rate table. */
 function overrideTable(overrides) {
   const table = new Map();
   for (const [model, p] of Object.entries(overrides ?? {})) {
-    if (num(p?.input) === null || num(p?.output) === null) continue;
+    if (num(p?.input) === null || num(p?.output) === null || p.input < 0 || p.output < 0) continue;
     const cacheWrite = (num(p.cacheWrite) ?? p.input) / 1e6;
     table.set(model.trim().toLowerCase(), { input: p.input / 1e6, output: p.output / 1e6, cacheRead: (num(p.cacheRead) ?? p.input) / 1e6, cacheWrite, cacheWrite1h: cacheWrite, fast: null, ultrafast: null, tiers: [] });
   }
@@ -137,7 +149,7 @@ const sumCat = (c) => c.input + c.cacheRead + c.cacheWrite + c.output;
 function priceRecord(table, rec, overrides) {
   const override = overrides ? lookupRate(overrides, rec.model) : null;
   const reported = !override && num(rec.reportedCostUsd) !== null ? rec.reportedCostUsd : null;
-  const rate = override ?? lookupRate(table, rec.model);
+  const rate = override ?? (rec.rateModel ? lookupRate(table, rec.rateModel) : null) ?? lookupRate(table, rec.model);
   const flat = (costUsd, source, savings) => ({ costUsd, source, category: null, premiumUsd: 0, savingsUsd: savings });
   if (!rate) return reported === null ? flat(0, "unpriced", 0) : flat(reported, "providerReported", 0);
   const r = ratesAt(rate, rec.speed, rec);
@@ -400,13 +412,15 @@ function addRecord(s, r, priced) {
 }
 
 /** Records -> what the panel draws: per provider, per model and per period (hour or day). */
-function summarize(records, window, table, overrides) {
+function summarize(records, window, table, overrides, aliases) {
   const providers = new Map();
   const models = new Map();
   const periods = new Map();
   const sessions = new Map();
-  for (const r of records) {
-    if (r.ts < window.sinceMs || r.ts > window.untilMs + 60000) continue;
+  for (const raw of records) {
+    if (raw.ts < window.sinceMs || raw.ts > window.untilMs + 60000) continue;
+    const mapped = aliases && aliases.get(String(raw.model).trim().toLowerCase());
+    const r = mapped ? { ...raw, model: mapped, rateModel: undefined } : raw;
     const priced = priceRecord(table, r, overrides);
     if (!providers.has(r.provider)) { providers.set(r.provider, emptyStats()); sessions.set(r.provider, new Set()); }
     addRecord(providers.get(r.provider), r, priced);
@@ -415,11 +429,13 @@ function summarize(records, window, table, overrides) {
     if (!models.has(mk)) models.set(mk, { provider: r.provider, model: r.model, ...emptyStats() });
     addRecord(models.get(mk), r, priced);
     const pk = window.resolution === "hour" ? hourKey(r.ts) : dayKey(r.ts);
-    if (!periods.has(pk)) periods.set(pk, { key: pk, byProvider: {} });
-    const by = periods.get(pk).byProvider;
-    by[r.provider] ??= { costUsd: 0, totalTokens: 0 };
-    by[r.provider].costUsd += priced.costUsd;
-    by[r.provider].totalTokens += r.input + r.cacheRead + r.cacheWrite + r.output;
+    if (!periods.has(pk)) periods.set(pk, { key: pk, byProvider: {}, byModel: {} });
+    const period = periods.get(pk);
+    for (const [by, name] of [[period.byProvider, r.provider], [period.byModel, mk]]) {
+      by[name] ??= { costUsd: 0, totalTokens: 0 };
+      by[name].costUsd += priced.costUsd;
+      by[name].totalTokens += r.input + r.cacheRead + r.cacheWrite + r.output;
+    }
   }
   return {
     providers: PROVIDERS.filter((p) => providers.has(p)).map((p) => ({ provider: p, sessions: sessions.get(p).size, ...providers.get(p) })),
@@ -439,8 +455,11 @@ function writeJson(file, value) {
   fs.renameSync(tmp, file);
 }
 
+/** HERDR_USAGE_USER_HOME points every reader at another home folder (tests). */
+const userHome = () => process.env.HERDR_USAGE_USER_HOME || os.homedir();
+
 function roots() {
-  const home = os.homedir();
+  const home = userHome();
   return {
     claude: path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "projects"),
     codex: path.join(process.env.CODEX_HOME || path.join(home, ".codex"), "sessions"),
@@ -472,6 +491,61 @@ async function loadPrices({ file, refresh = false, now = Date.now() } = {}) {
   }
 }
 
+/** Readers for the other agents, one module each beside this file (bin/usage-providers/*.cjs). */
+function extraProviders() {
+  const dir = path.join(path.dirname(fs.realpathSync(__filename)), "usage-providers");
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".cjs")).sort(); } catch { return []; }
+  const out = [];
+  for (const name of names) {
+    try {
+      const mod = require(path.join(dir, name));
+      if (mod && typeof mod.provider === "string" && PROVIDERS.includes(mod.provider) && !LABELS[mod.provider]) out.push(mod);
+    } catch { /* a broken reader must not take the others down */ }
+  }
+  return out;
+}
+
+/** Providers the person let us read a sign-in for (Cursor's and Antigravity's account figures). */
+const accessFile = () => path.join(stateDir(), "access.json");
+function readAccess() {
+  const held = readJson(accessFile());
+  return new Set(Array.isArray(held?.allowed) ? held.allowed.filter((p) => PROVIDERS.includes(p)) : []);
+}
+function setAccess(provider, allowed) {
+  if (!PROVIDERS.includes(provider)) throw Object.assign(new Error(`unknown provider "${provider}" (one of ${PROVIDERS.join(", ")})`), { exit: 2 });
+  const set = readAccess();
+  if (allowed) set.add(provider); else set.delete(provider);
+  writeJson(accessFile(), { allowed: [...set].sort() });
+  return [...set].sort();
+}
+// A reader that can only use a key from the environment has nothing to ask for without one.
+const CAN_ASK = { cursor: (env) => Boolean(env.CURSOR_API_KEY || env.CURSOR_AUTH_TOKEN) };
+const canAsk = (provider) => !CAN_ASK[provider] || CAN_ASK[provider](process.env);
+const needsAccess = (message) => typeof message === "string" && /herdr-usage access allow|Allow herdr-usage/.test(message);
+
+async function scanExtras(sinceMs, sources, accessRequests) {
+  const access = readAccess();
+  const records = [];
+  for (const mod of extraProviders()) {
+    if (typeof mod.scan !== "function") continue;
+    let result;
+    try {
+      result = await mod.scan({ sinceMs, home: userHome(), env: process.env, allowCredentials: access.has(mod.provider) });
+    } catch (e) {
+      result = { records: [], source: { provider: mod.provider, dir: "", status: "failed", scannedFiles: 0, cachedFiles: 0, failedFiles: 0, message: `Could not read ${mod.label ?? mod.provider} usage (${e.message}).` } };
+    }
+    const source = { provider: mod.provider, dir: "", status: "ok", scannedFiles: 0, cachedFiles: 0, failedFiles: 0, message: null, ...result.source };
+    if (needsAccess(source.message) && !access.has(mod.provider)) {
+      if (canAsk(mod.provider)) accessRequests.push({ provider: mod.provider, label: mod.label ?? mod.provider, message: source.message });
+      source.message = null;
+    }
+    sources.push(source);
+    records.push(...dedupe((result.records ?? []).filter((r) => r && r.ts >= sinceMs && r.model).map((r) => ({ speed: "standard", key: null, session: "", cacheWrite1h: 0, reportedCostUsd: null, ...r, provider: mod.provider }))));
+  }
+  return records;
+}
+
 async function buildSummary({ days = 30, pricesFile, refreshPrices = false, now = Date.now() } = {}) {
   const started = Date.now();
   const window = makeWindow(days, now);
@@ -492,6 +566,8 @@ async function buildSummary({ days = 30, pricesFile, refreshPrices = false, now 
     else if (entry.mtimeMs < keepAfter || !fs.existsSync(file)) { delete cache.files[file]; cache.dirty = true; }
   }
   if (cache.dirty) { try { writeJson(cacheFile, { version: CACHE_VERSION, files: cache.files }); } catch { /* the cache only saves time */ } }
+  const accessRequests = [];
+  all.push(...(await scanExtras(window.sinceMs, sources, accessRequests)));
   const prices = await loadPrices({ file: pricesFile, refresh: refreshPrices, now });
   const table = parseRateTable(prices.doc);
   const overridesDoc = readJson(path.join(stateDir(), "price-overrides.json"));
@@ -499,11 +575,49 @@ async function buildSummary({ days = 30, pricesFile, refreshPrices = false, now 
     version: 1,
     readAt: new Date(now).toISOString(),
     window,
-    ...summarize(all, window, table, overridesDoc ? overrideTable(overridesDoc) : null),
+    ...summarize(all, window, table, overridesDoc ? overrideTable(overridesDoc) : null, aliasMap(overridesDoc)),
     pricing: { status: prices.status, source: "LiteLLM", fetchedAt: prices.fetchedAt, knownModels: table.size, overrides: Object.keys(overridesDoc ?? {}).length },
     sources,
+    accessRequests,
     scanDurationMs: Date.now() - started,
   };
+}
+
+const overridesFile = () => path.join(stateDir(), "price-overrides.json");
+
+/** Text a person typed -> a price in USD per million tokens, or null. Blank is undefined. */
+function parsePrice(raw) {
+  const text = String(raw ?? "").trim().replace(",", ".");
+  if (text === "") return undefined;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return null;
+  const value = Number(text);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** Sets, maps or removes one model's own price. Blank cache rates use the input price. */
+function editPrice(action, model, flags = {}) {
+  const doc = readJson(overridesFile()) ?? {};
+  const name = String(model ?? "").trim();
+  if (action === "ls") return doc;
+  if (!name) throw Object.assign(new Error("a model ID is needed"), { exit: 2 });
+  if (action === "rm") delete doc[name];
+  else {
+    const entry = {};
+    for (const [flag, key, required] of [["input", "input", true], ["output", "output", true], ["cache-read", "cacheRead", false], ["cache-write", "cacheWrite", false]]) {
+      const value = parsePrice(flags[flag]);
+      if (value === null) throw Object.assign(new Error(`--${flag} must be a price in USD per million tokens, 0 or more`), { exit: 2 });
+      if (value !== undefined) entry[key] = value;
+      else if (required && !flags["map-to"]) throw Object.assign(new Error(`--${flag} is needed (USD per million tokens), or --map-to <model>`), { exit: 2 });
+    }
+    if (flags["map-to"]) {
+      if (String(flags["map-to"]).trim() === name) throw Object.assign(new Error("a model cannot map to itself"), { exit: 2 });
+      entry.mapTo = String(flags["map-to"]).trim();
+    }
+    if (entry.input === undefined || entry.output === undefined) { delete entry.input; delete entry.output; delete entry.cacheRead; delete entry.cacheWrite; }
+    doc[name] = entry;
+  }
+  writeJson(overridesFile(), doc);
+  return doc;
 }
 
 // ------------------------------------------------------------------ limits
@@ -533,7 +647,36 @@ function claudeLimits(response) {
   if (spend && spend.enabled && spend.limit && spend.used && spend.limit.amount_minor > 0 && spend.used.currency === spend.limit.currency && spend.used.exponent === spend.limit.exponent) {
     windows.push({ id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: clamp((spend.used.amount_minor / spend.limit.amount_minor) * 100) });
   }
-  return { plan, windows };
+  const resetCredits = claudeResetCredits(rl.cedar_ember, Date.now());
+  return { plan, windows, ...(resetCredits ? { resetCredits } : {}) };
+}
+
+const RESET_KINDS = {
+  session: ["5-hour reset", "Refills your 5-hour limit."],
+  weekly: ["Weekly reset", "Refills your weekly limit."],
+  fable: ["Fable reset", "Refills your Fable allowance and gives back what Fable used on your weekly limit."],
+  full: ["Full reset", "Refills your 5-hour and weekly limits."],
+};
+
+/** Claude's banked resets, grouped as Claude Code groups them. Shown only: redeeming one needs
+ *  Claude's own sign-in, so that stays in Claude Code (/usage). */
+function claudeResetCredits(block, now) {
+  if (!block || block.eligible !== true || !Array.isArray(block.grants)) return undefined;
+  const live = block.grants.filter((g) => g && typeof g.id === "string" && Number.isInteger(g.resets_left) && g.resets_left > 0 && !g.paused && g.usable_now && (g.ends_at == null || Date.parse(g.ends_at) > now));
+  const kind = (g) => {
+    if (g.gives_back_weekly) return "fable";
+    if (RESET_KINDS[g.type] && g.type !== "fable") return g.type;
+    const clears = Array.isArray(g.clears) ? g.clears : [];
+    const session = clears.includes("five_hour");
+    const other = clears.some((c) => c !== "five_hour");
+    return session && !other ? "session" : other && !session ? "weekly" : "full";
+  };
+  const options = Object.keys(RESET_KINDS).flatMap((k) => {
+    const grants = live.filter((g) => kind(g) === k);
+    if (!grants.length) return [];
+    return [{ creditId: grants[0].id, label: RESET_KINDS[k][0], description: RESET_KINDS[k][1], availableCount: grants.reduce((n, g) => n + g.resets_left, 0), expiresAt: iso(grants[0].ends_at) }];
+  });
+  return { availableCount: live.reduce((n, g) => n + g.resets_left, 0), options, redeem: "In Claude Code, run /usage to use a reset." };
 }
 
 /** Codex's account/rateLimits/read answer -> { plan, windows }. primary/secondary are positions. */
@@ -551,7 +694,10 @@ function codexLimits(result) {
   }
   const own = snap.individualLimit;
   if (own && Number.isFinite(own.remainingPercent)) windows.push({ id: "individual", kind: "monthly", label: "Monthly credit limit", usedPercent: clamp(100 - own.remainingPercent), resetsAt: iso(own.resetsAt) });
-  return { plan, windows };
+  const credits = result.rateLimitResetCredits;
+  if (!credits || !(credits.availableCount > 0)) return { plan, windows };
+  const expiries = (credits.credits ?? []).filter((c) => c && c.status === "available" && typeof c.expiresAt === "number").map((c) => c.expiresAt);
+  return { plan, windows, resetCredits: { availableCount: Math.max(0, credits.availableCount), nextExpiresAt: expiries.length ? iso(Math.min(...expiries)) : undefined, redeemable: true } };
 }
 
 /** Runs a CLI that speaks JSON lines on stdio. `drive` gets each parsed line and a send function,
@@ -631,10 +777,47 @@ async function probeCodex() {
   return { ...account, ...codexLimits(r.value.result) };
 }
 
+const RESET_OUTCOMES = { reset: "Reset applied. Your windows have cleared.", nothingToReset: "Nothing to reset right now.", noCredit: "No reset credit left.", alreadyRedeemed: "That credit was already redeemed." };
+
+/** Spends one of Codex's banked resets, through Codex itself. The caller has asked the person. */
+async function consumeCodexResetCredit() {
+  const r = await converse(process.env.HERDR_USAGE_CODEX || "codex", ["app-server"], {
+    timeoutMs: 20000,
+    start: (send) => send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "herdr-usage", title: "Herdr Usage", version: "0.1.0" } } }),
+    drive: (m, send) => {
+      if (m.id === 1) { send({ jsonrpc: "2.0", method: "initialized" }); send({ jsonrpc: "2.0", id: 2, method: "account/rateLimitResetCredit/consume", params: { idempotencyKey: crypto.randomUUID() } }); return undefined; }
+      if (m.id !== 2) return undefined;
+      return m.result ? { outcome: m.result.outcome } : { error: m.error?.message ?? "refused" };
+    },
+  });
+  if (r.missing) throw new Error("codex is not installed");
+  if (!r.value || r.value.error) throw new Error(`Codex could not redeem the reset credit (${r.error ?? r.value?.error}).`);
+  return { outcome: r.value.outcome, message: RESET_OUTCOMES[r.value.outcome] ?? `Codex answered: ${r.value.outcome}` };
+}
+
+async function probeExtras() {
+  const access = readAccess();
+  return Promise.all(extraProviders().filter((mod) => typeof mod.limits === "function").map(async (mod) => {
+    try {
+      const account = await mod.limits({ home: userHome(), env: process.env, allowCredentials: access.has(mod.provider) });
+      if (!account) return null;
+      const out = { windows: [], ...account, provider: mod.provider, label: account.label ?? mod.label ?? mod.provider };
+      if (out.unavailable && needsAccess(out.unavailable.message) && !access.has(mod.provider)) {
+        if (!canAsk(mod.provider)) return null;
+        out.needsAccess = true;
+      }
+      return out;
+    } catch (e) {
+      return { provider: mod.provider, label: mod.label ?? mod.provider, windows: [], unavailable: { reason: "probeFailed", message: `${mod.label ?? mod.provider} could not report limits (${e.message}).` } };
+    }
+  }));
+}
+
 async function buildLimits({ cached = false } = {}) {
   const file = path.join(stateDir(), "limits.json");
   if (cached) return readJson(file) ?? { version: 1, checkedAt: null, accounts: [] };
-  const accounts = (await Promise.all([probeClaude(), probeCodex()])).filter(Boolean);
+  const [claude, codex, extras] = await Promise.all([probeClaude(), probeCodex(), probeExtras()]);
+  const accounts = [codex, claude, ...extras].filter(Boolean).sort((a, b) => PROVIDERS.indexOf(a.provider) - PROVIDERS.indexOf(b.provider));
   const previous = readJson(file);
   // A failed probe keeps the last good bars, as t3code does.
   for (const a of accounts) {
@@ -682,17 +865,25 @@ const HELP = `herdr-usage: what your coding agents cost (Claude Code, Codex)
   herdr-usage limits [--json] [--cached]
       Subscription windows (session, weekly, monthly) as each CLI reports them.
 
-State lives in ~/.herdr/usage (scan cache, price table, last limits). Set your own prices in
-~/.herdr/usage/price-overrides.json: { "<model>": { "input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75 } } (USD per million tokens).`;
+  herdr-usage price ls | set <model> --input N --output N [--cache-read N] [--cache-write N] [--map-to <model>] | rm <model>
+      Your own prices in USD per million tokens. Blank cache rates use the input price; --map-to
+      counts a model's usage as another model.
+  herdr-usage access ls | allow <provider> | deny <provider>
+      Lets a reader use that agent's sign-in to ask its service for account usage (Cursor, Antigravity).
+  herdr-usage reset-credit codex --yes
+      Spends one of Codex's banked limit resets.
+
+Providers: ${PROVIDERS.join(", ")}. State lives in ~/.herdr/usage (scan cache, price table, last
+limits, price-overrides.json, access.json).`;
 
 function parseFlags(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (!a.startsWith("--")) throw Object.assign(new Error(`unexpected argument "${a}"`), { exit: 2 });
+    if (!a.startsWith("--")) { (flags._ ??= []).push(a); continue; }
     const name = a.slice(2);
-    if (name === "days" || name === "prices") { flags[name] = argv[++i]; if (flags[name] === undefined) throw Object.assign(new Error(`--${name} needs a value`), { exit: 2 }); }
-    else if (["json", "cached", "refresh-prices"].includes(name)) flags[name] = true;
+    if (["days", "prices", "input", "output", "cache-read", "cache-write", "map-to"].includes(name)) { flags[name] = argv[++i]; if (flags[name] === undefined) throw Object.assign(new Error(`--${name} needs a value`), { exit: 2 }); }
+    else if (["json", "cached", "refresh-prices", "yes"].includes(name)) flags[name] = true;
     else throw Object.assign(new Error(`unknown flag --${name}`), { exit: 2 });
   }
   return flags;
@@ -703,6 +894,30 @@ async function main(argv = process.argv.slice(2)) {
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { process.stdout.write(HELP + "\n"); return 0; }
   try {
     const flags = parseFlags(rest);
+    const pos = flags._ ?? [];
+    const noArgs = () => { if (pos.length) throw Object.assign(new Error(`unexpected argument "${pos[0]}"`), { exit: 2 }); };
+    if (cmd === "price") {
+      const [action = "ls", model] = pos;
+      if (!["ls", "set", "rm"].includes(action)) throw Object.assign(new Error("price takes ls, set or rm"), { exit: 2 });
+      const doc = editPrice(action, model, flags);
+      process.stdout.write((flags.json ? JSON.stringify(doc) : Object.entries(doc).map(([m, p]) => `${m}  ${p.mapTo ? `-> ${p.mapTo}  ` : ""}${p.input !== undefined ? `in ${p.input} out ${p.output}${p.cacheRead !== undefined ? ` cache read ${p.cacheRead}` : ""}${p.cacheWrite !== undefined ? ` cache write ${p.cacheWrite}` : ""}` : ""}`).join("\n") || "No custom prices.") + "\n");
+      return 0;
+    }
+    if (cmd === "access") {
+      const [action = "ls", provider] = pos;
+      if (!["ls", "allow", "deny"].includes(action)) throw Object.assign(new Error("access takes ls, allow or deny"), { exit: 2 });
+      const allowed = action === "ls" ? [...readAccess()].sort() : setAccess(provider, action === "allow");
+      process.stdout.write((flags.json ? JSON.stringify({ allowed }) : allowed.length ? `Allowed: ${allowed.join(", ")}` : "No provider sign-in is allowed.") + "\n");
+      return 0;
+    }
+    if (cmd === "reset-credit") {
+      if (pos[0] !== "codex") throw Object.assign(new Error("only Codex resets can be used here; for Claude, run /usage in Claude Code"), { exit: 2 });
+      if (!flags.yes) throw Object.assign(new Error("this spends a reset credit; pass --yes to go ahead"), { exit: 2 });
+      const r = await consumeCodexResetCredit();
+      process.stdout.write((flags.json ? JSON.stringify(r) : r.message) + "\n");
+      return 0;
+    }
+    noArgs();
     if (cmd === "summary") {
       const days = flags.days === undefined ? 30 : Number(flags.days);
       if (!WINDOW_DAYS.includes(days)) throw Object.assign(new Error(`--days must be one of ${WINDOW_DAYS.join(", ")}`), { exit: 2 });
@@ -723,5 +938,5 @@ async function main(argv = process.argv.slice(2)) {
   }
 }
 
-module.exports = { parseRateTable, overrideTable, lookupRate, priceRecord, parseClaudeLine, parseCodexLine, codexState, dedupe, parseTranscript, makeWindow, summarize, claudeLimits, codexLimits, buildSummary, parseFlags, main };
+module.exports = { aliasMap, parsePrice, editPrice, claudeResetCredits, readAccess, setAccess, extraProviders, PROVIDERS, parseRateTable, overrideTable, lookupRate, priceRecord, parseClaudeLine, parseCodexLine, codexState, dedupe, parseTranscript, makeWindow, summarize, claudeLimits, codexLimits, buildSummary, parseFlags, main };
 if (require.main === module) main().then((code) => { process.exitCode = code; });

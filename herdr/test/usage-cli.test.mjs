@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 const require = createRequire(import.meta.url);
-const { parseRateTable, overrideTable, lookupRate, priceRecord, parseClaudeLine, parseCodexLine, codexState, dedupe, parseTranscript, makeWindow, summarize, claudeLimits, codexLimits, buildSummary, parseFlags } = require("../bin/usage.cjs");
+const { aliasMap, parsePrice, editPrice, claudeResetCredits, readAccess, setAccess, parseRateTable, overrideTable, lookupRate, priceRecord, parseClaudeLine, parseCodexLine, codexState, dedupe, parseTranscript, makeWindow, summarize, claudeLimits, codexLimits, buildSummary, parseFlags } = require("../bin/usage.cjs");
 
 const PRICES = {
   "claude-test-1": { input_cost_per_token: 3e-6, output_cost_per_token: 15e-6, cache_read_input_token_cost: 0.3e-6, cache_creation_input_token_cost: 3.75e-6, cache_creation_input_token_cost_above_1hr: 6e-6, provider_specific_entry: { fast: 2 } },
@@ -182,6 +182,7 @@ test("buildSummary reads transcripts from disk, dedupes across files and caches 
     process.env.HERDR_USAGE_HOME = path.join(tmp, "state");
     process.env.CLAUDE_CONFIG_DIR = path.join(tmp, "claude");
     process.env.CODEX_HOME = path.join(tmp, "codex");
+    process.env.HERDR_USAGE_USER_HOME = path.join(tmp, "home");
     const dir = path.join(tmp, "claude", "projects", "p");
     fs.mkdirSync(dir, { recursive: true });
     const now = Date.now();
@@ -192,6 +193,7 @@ test("buildSummary reads transcripts from disk, dedupes across files and caches 
     fs.writeFileSync(prices, JSON.stringify(PRICES));
     const first = await buildSummary({ days: 7, pricesFile: prices, now });
     assert.equal(first.providers.length, 1);
+    assert.deepEqual(first.accessRequests.filter((a) => a.provider === "claude"), []);
     assert.equal(first.providers[0].records, 2);
     near(first.providers[0].costUsd, 3 + 15 + 3);
     assert.equal(first.sources.find((s) => s.provider === "claude").scannedFiles, 2);
@@ -205,14 +207,82 @@ test("buildSummary reads transcripts from disk, dedupes across files and caches 
     near(third.providers[0].costUsd, 3);
     assert.equal(third.pricing.overrides, 1);
   } finally {
-    for (const k of ["HERDR_USAGE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    for (const k of ["HERDR_USAGE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERDR_USAGE_USER_HOME"]) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("parseFlags rejects what it does not know", () => {
+test("parseFlags keeps positionals and rejects unknown flags", () => {
   assert.deepEqual(parseFlags(["--days", "7", "--json"]), { days: "7", json: true });
+  assert.deepEqual(parseFlags(["set", "m", "--input", "1"]), { _: ["set", "m"], input: "1" });
   assert.throws(() => parseFlags(["--nope"]), /unknown flag/);
   assert.throws(() => parseFlags(["--days"]), /needs a value/);
-  assert.throws(() => parseFlags(["extra"]), /unexpected argument/);
+});
+
+const withState = (fn) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-usage-"));
+  const saved = process.env.HERDR_USAGE_HOME;
+  process.env.HERDR_USAGE_HOME = tmp;
+  try { return fn(tmp); } finally {
+    if (saved === undefined) delete process.env.HERDR_USAGE_HOME; else process.env.HERDR_USAGE_HOME = saved;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+};
+
+test("editPrice sets, maps and removes a model's own price", () => withState(() => {
+  assert.deepEqual(editPrice("ls"), {});
+  assert.deepEqual(editPrice("set", "m1", { input: "3", output: "15", "cache-read": "0,3" }), { m1: { input: 3, output: 15, cacheRead: 0.3 } });
+  assert.deepEqual(editPrice("set", "m2", { "map-to": "m1" }).m2, { mapTo: "m1" });
+  assert.deepEqual(editPrice("set", "m3", { input: "0", output: "0", "map-to": "m1" }).m3, { input: 0, output: 0, mapTo: "m1" });
+  assert.throws(() => editPrice("set", "m4", { input: "1" }), /--output is needed/);
+  assert.throws(() => editPrice("set", "m4", { input: "-1", output: "1" }), /--input must be a price/);
+  assert.throws(() => editPrice("set", "m4", { "map-to": "m4" }), /cannot map to itself/);
+  assert.throws(() => editPrice("set", "", { input: "1", output: "1" }), /model ID/);
+  assert.deepEqual(Object.keys(editPrice("rm", "m1")), ["m2", "m3"]);
+  assert.equal(parsePrice(""), undefined);
+  assert.equal(parsePrice("abc"), null);
+  assert.equal(parsePrice("1e-1"), 0.1);
+}));
+
+test("a mapped model's usage counts and prices as the model it maps to", () => {
+  const w = makeWindow(7, new Date(2026, 11, 13, 15).getTime());
+  const ts = new Date(2026, 11, 13, 9).getTime();
+  const s = summarize([rec({ ts, model: "local-alias", input: 1e6 }), rec({ ts, model: "claude-test-1", input: 1e6 })], w, parseRateTable(PRICES), null, aliasMap({ "Local-Alias": { mapTo: "claude-test-1" }, self: { mapTo: "self" } }));
+  assert.deepEqual(s.models.map((m) => [m.model, m.records]), [["claude-test-1", 2]]);
+  near(s.models[0].costUsd, 6);
+  assert.deepEqual(Object.keys(s.periods[0].byModel), ["claude:claude-test-1"]);
+  near(s.periods[0].byModel["claude:claude-test-1"].costUsd, 6);
+});
+
+test("a record's rateModel prices it when its own name is unknown", () => {
+  const p = priceRecord(parseRateTable(PRICES), rec({ model: "gateway/odd-name", rateModel: "claude-test-1", input: 1e6 }));
+  near(p.costUsd, 3);
+});
+
+test("access is remembered per provider", () => withState(() => {
+  assert.deepEqual([...readAccess()], []);
+  assert.deepEqual(setAccess("cursor", true), ["cursor"]);
+  assert.deepEqual(setAccess("antigravity", true), ["antigravity", "cursor"]);
+  assert.deepEqual(setAccess("cursor", false), ["antigravity"]);
+  assert.throws(() => setAccess("nope", true), /unknown provider/);
+}));
+
+test("reset credits: Claude's grants are grouped, Codex's are counted", () => {
+  const now = Date.parse("2026-12-13T00:00:00Z");
+  const c = claudeResetCredits({ eligible: true, next_grant_id: "g1", grants: [
+    { id: "g1", resets_left: 2, usable_now: true, type: "weekly", ends_at: "2026-12-20T00:00:00Z" },
+    { id: "g2", resets_left: 1, usable_now: true, gives_back_weekly: true },
+    { id: "g3", resets_left: 1, usable_now: true, clears: ["five_hour"] },
+    { id: "g4", resets_left: 5, usable_now: true, paused: true },
+    { id: "g5", resets_left: 5, usable_now: true, ends_at: "2026-12-01T00:00:00Z" },
+    { id: "g6", resets_left: 0, usable_now: true },
+  ] }, now);
+  assert.equal(c.availableCount, 4);
+  assert.deepEqual(c.options.map((o) => [o.label, o.availableCount, o.creditId]), [["5-hour reset", 1, "g3"], ["Weekly reset", 2, "g1"], ["Fable reset", 1, "g2"]]);
+  assert.equal(c.redeemable, undefined);
+  assert.equal(claudeResetCredits({ eligible: false, grants: [] }, now), undefined);
+  assert.equal(claudeResetCredits(null, now), undefined);
+  const x = codexLimits({ rateLimits: { limitId: "codex", planType: "plus", primary: { usedPercent: 1 } }, rateLimitResetCredits: { availableCount: 2, credits: [{ status: "available", expiresAt: 1798103597 }, { status: "used", expiresAt: 5 }] } });
+  assert.deepEqual(x.resetCredits, { availableCount: 2, nextExpiresAt: new Date(1798103597000).toISOString(), redeemable: true });
+  assert.equal(codexLimits({ rateLimits: { limitId: "codex" }, rateLimitResetCredits: { availableCount: 0, credits: [] } }).resetCredits, undefined);
 });

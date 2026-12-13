@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatUsd, formatTokens, formatPercent, plural, periodLabel, view, rankProviders, rankModels, niceMax, chartBars, costTypeSegments, fade, inkColor, remainingPercent, elapsedShare, paceOf, formatDuration, resetsIn, ago } from "../mods/usage/logic.js";
+import { formatUsd, formatTokens, formatPercent, plural, periodLabel, view, rankProviders, rankModels, niceMax, chartBars, costTypeSegments, fade, inkColor, remainingPercent, elapsedShare, paceOf, formatDuration, resetsIn, ago, mergeSummaries, modelView, priceRows, priceChange, PROVIDER_ORDER } from "../mods/usage/logic.js";
 
 test("formatUsd groups thousands and never shows a small cost as zero", () => {
   assert.equal(formatUsd(0), "$0.00");
@@ -126,4 +126,59 @@ test("limit windows: remaining, pace and reset text", () => {
   assert.equal(ago("2026-12-12T23:59:30Z", now), "just now");
   assert.equal(ago("2026-12-12T22:00:00Z", now), "2h ago");
   assert.equal(ago(null, now), null);
+});
+
+test("mergeSummaries adds machines together and labels their notes", () => {
+  const other = { ...summary, sources: [{ provider: "claude", message: "Could not read 1 transcript." }], accessRequests: [{ provider: "cursor", label: "Cursor" }],
+    periods: [{ key: "2026-12-02", byProvider: { claude: { costUsd: 5, totalTokens: 50 } }, byModel: { "claude:a": { costUsd: 5, totalTokens: 50 } } }] };
+  assert.equal(mergeSummaries([{ summary: null }]), null);
+  assert.equal(mergeSummaries([{ summary }]), summary);
+  const m = mergeSummaries([{ summary, label: "This computer", env: null }, { summary: other, label: "vps", env: "vps" }, { summary: undefined, label: "down", env: "down" }]);
+  const v = view(m);
+  assert.equal(v.costUsd, 80);
+  assert.equal(v.sessions, 8);
+  assert.equal(v.categoryCost.input, 20);
+  assert.deepEqual(m.providers.map((p) => p.provider), PROVIDER_ORDER.filter((p) => p === "codex" || p === "claude"));
+  assert.equal(m.models.find((x) => x.model === "a").costUsd, 60);
+  assert.deepEqual(m.periods.map((p) => p.key), ["2026-12-01", "2026-12-02"]);
+  assert.equal(m.periods[1].byProvider.claude.costUsd, 5);
+  assert.equal(m.periods[1].byProvider.codex.costUsd, 10);
+  assert.equal(m.sources[0].message, "vps: Could not read 1 transcript.");
+  assert.deepEqual(m.accessRequests, [{ provider: "cursor", label: "Cursor", env: "vps", envLabel: "vps" }]);
+});
+
+test("modelView gives one model's figures and its own periods", () => {
+  const s = { ...summary, models: [{ provider: "claude", model: "a", ...stats({ costUsd: 30, totalTokens: 300, records: 6, uncachedInputTokens: 50, cachedInputTokens: 150, outputTokens: 100, unpricedTokens: 100 }) }, summary.models[2]],
+    periods: [{ key: "2026-12-01", byProvider: { claude: { costUsd: 30, totalTokens: 300 } }, byModel: { "claude:a": { costUsd: 30, totalTokens: 300 } } }, { key: "2026-12-02", byProvider: {}, byModel: { "codex:c": { costUsd: 0, totalTokens: 100 } } }] };
+  const m = modelView(s, "claude:a");
+  assert.equal(m.cacheHit, 0.75);
+  assert.equal(m.perMillion, (30 / 200) * 1e6);
+  assert.equal(m.costShare, 0.75);
+  assert.deepEqual(m.periods.map((p) => [p.key, p.byProvider.claude.costUsd]), [["2026-12-01", 30]]);
+  const c = modelView(s, "codex:c");
+  assert.deepEqual([c.costUnknown, c.perMillion, c.cacheHit], [true, null, null]);
+  assert.equal(modelView(s, "nope:x"), null);
+});
+
+test("priceRows lists custom prices first, then usage with unpriced models on top", () => {
+  const rows = priceRows({ mine: { input: 1, output: 2 }, alias: { mapTo: "mine" } }, [{ model: "big", totalTokens: 9, unpricedTokens: 0 }, { model: "odd", totalTokens: 1, unpricedTokens: 1 }, { model: "Mine", totalTokens: 5 }]);
+  assert.deepEqual(rows.map((r) => [r.model, r.custom, Boolean(r.unpriced)]), [["mine", true, false], ["alias", true, false], ["odd", false, true], ["big", false, false]]);
+  assert.deepEqual([rows[0].input, rows[0].cacheRead, rows[1].mapTo], [1, "", "mine"]);
+});
+
+test("priceChange turns an edited row into a CLI call, or says why not", () => {
+  const blank = { model: "m", mapTo: "", input: "", output: "", cacheRead: "", cacheWrite: "", custom: false };
+  const own = { ...blank, input: 3, output: 15, custom: true };
+  assert.equal(priceChange(blank, blank), null);
+  assert.equal(priceChange(own, { ...own, input: "3", output: "15" }), null);
+  assert.deepEqual(priceChange(blank, { ...blank, input: " 3 ", output: "15", cacheRead: "0,3" }), { set: "m", flags: ["--input", "3", "--output", "15", "--cache-read", "0,3"] });
+  assert.deepEqual(priceChange(blank, { ...blank, mapTo: "other" }), { set: "m", flags: ["--map-to", "other"] });
+  assert.deepEqual(priceChange(own, { ...blank }), { rm: "m" });
+  assert.match(priceChange(blank, { ...blank, input: "3" }).error, /both an input and an output/);
+  assert.match(priceChange(blank, { ...blank, input: "x", output: "1" }).error, /numbers/);
+  assert.match(priceChange(blank, { ...blank, cacheRead: "1" }).error, /cache prices need/);
+  assert.match(priceChange(blank, { ...blank, mapTo: "M" }).error, /cannot map to itself/);
+  assert.match(priceChange(null, { ...blank, model: "", input: "1", output: "1" }).error, /Enter a model ID/);
+  assert.equal(priceChange(null, { ...blank, model: "" }), null);
+  assert.deepEqual(priceChange(null, { ...blank, model: "new", input: "1", output: "2" }), { set: "new", flags: ["--input", "1", "--output", "2"] });
 });

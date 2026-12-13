@@ -3,12 +3,19 @@
 
 export const METRICS = [["cost", "Cost"], ["tokens", "Tokens"], ["limits", "Limits"]];
 export const WINDOWS = [[1, "Past 24h"], [7, "7 days"], [30, "30 days"], [90, "90 days"]];
-/** color null: the theme's foreground (Codex is drawn in ink, as in t3code). */
+/** t3code's order, names and colors (it calls its `cursor` provider Grok Build). color null: the theme's foreground; ink: the foreground at that strength. */
 export const PROVIDERS = {
-  claude: { label: "Claude Code", color: "#d97757", icon: "icons/claude.svg" },
   codex: { label: "Codex", color: null, icon: "icons/codex.svg" },
+  claude: { label: "Claude Code", color: "#d97757", icon: "icons/claude.svg" },
+  grok: { label: "Grok Build (legacy ACP)", color: null, ink: 72, icon: "icons/grok.svg", tint: true },
+  cursor: { label: "Grok Build", color: "#8b8b8b", icon: "icons/cursor.svg", tint: true },
+  opencode: { label: "OpenCode", color: "#5b9bbd", icon: "icons/opencode.svg", tint: true },
+  antigravity: { label: "Antigravity", color: "#8c7bd1", icon: "icons/antigravity.svg" },
+  pi: { label: "Pi", color: "#4d9f8a", icon: "icons/pi.svg", tint: true },
+  muse: { label: "Muse Code", color: "#0866ff", icon: "icons/muse.svg", tint: true },
 };
 export const PROVIDER_ORDER = Object.keys(PROVIDERS);
+export const providerLabel = (p) => PROVIDERS[p]?.label ?? p;
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const group = (s) => s.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -198,4 +205,90 @@ export function ago(iso, now) {
   const at = iso ? Date.parse(iso) : NaN;
   if (!Number.isFinite(at)) return null;
   return now - at < 60000 ? "just now" : `${formatDuration(now - at)} ago`;
+}
+
+// ------------------------------------------------------------------ one model, several machines
+
+const addInto = (into, from) => {
+  for (const [k, v] of Object.entries(from ?? {})) {
+    if (typeof v === "number") into[k] = (into[k] ?? 0) + v;
+    else if (v && typeof v === "object" && !Array.isArray(v)) into[k] = addInto(into[k] ?? {}, v);
+    else if (!(k in into)) into[k] = v;
+  }
+  return into;
+};
+
+/** Summaries of the same window from several machines, as one. `env` labels where a note came from. */
+export function mergeSummaries(list) {
+  const loaded = list.filter((x) => x && x.summary);
+  if (loaded.length === 0) return null;
+  if (loaded.length === 1 && !loaded[0].label) return loaded[0].summary;
+  const first = loaded[0].summary;
+  const providers = new Map();
+  const models = new Map();
+  const periods = new Map();
+  const sources = [];
+  const accessRequests = [];
+  for (const { summary, label, env } of loaded) {
+    for (const p of summary.providers ?? []) providers.set(p.provider, addInto(providers.get(p.provider) ?? {}, p));
+    for (const m of summary.models ?? []) { const k = `${m.provider}:${m.model}`; models.set(k, addInto(models.get(k) ?? {}, m)); }
+    for (const p of summary.periods ?? []) periods.set(p.key, addInto(periods.get(p.key) ?? {}, p));
+    for (const s of summary.sources ?? []) sources.push(label && s.message ? { ...s, message: `${label}: ${s.message}` } : s);
+    for (const a of summary.accessRequests ?? []) accessRequests.push({ ...a, env: env ?? null, envLabel: label ?? null });
+  }
+  return {
+    ...first,
+    providers: PROVIDER_ORDER.filter((p) => providers.has(p)).map((p) => providers.get(p)),
+    models: [...models.values()].sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens),
+    periods: [...periods.values()].sort((a, b) => (a.key < b.key ? -1 : 1)),
+    sources,
+    accessRequests,
+  };
+}
+
+/** One model for its dialog: its figures, its own periods, cache hit rate and price per million. */
+export function modelView(summary, key) {
+  const m = (summary?.models ?? []).find((x) => `${x.provider}:${x.model}` === key);
+  if (!m) return null;
+  const total = view(summary);
+  const input = m.uncachedInputTokens + m.cachedInputTokens + m.cacheCreationTokens;
+  const priced = m.totalTokens - (m.unpricedTokens ?? 0);
+  const costUnknown = m.records > 0 && m.unpricedRecords === m.records;
+  return {
+    ...m,
+    costUnknown,
+    costShare: share(m.costUsd, total.costUsd),
+    cacheHit: input === 0 ? null : m.cachedInputTokens / input,
+    perMillion: priced <= 0 || costUnknown ? null : (m.costUsd / priced) * 1e6,
+    periods: (summary.periods ?? []).filter((p) => p.byModel?.[key]).map((p) => ({ key: p.key, byProvider: { [m.provider]: p.byModel[key] }, costUsd: p.byModel[key].costUsd, totalTokens: p.byModel[key].totalTokens })),
+  };
+}
+
+/** The price editor's rows: every model with its own price or mapping, then the rest of the usage. */
+export function priceRows(overrides, models) {
+  const rows = Object.entries(overrides ?? {}).map(([model, p]) => ({ model, mapTo: p.mapTo ?? "", input: p.input ?? "", output: p.output ?? "", cacheRead: p.cacheRead ?? "", cacheWrite: p.cacheWrite ?? "", custom: true }));
+  const have = new Set(rows.map((r) => r.model.toLowerCase()));
+  const rest = [...new Map((models ?? []).map((m) => [m.model.toLowerCase(), m])).values()].filter((m) => !have.has(m.model.toLowerCase()))
+    .sort((a, b) => (b.unpricedTokens ?? 0) - (a.unpricedTokens ?? 0) || b.totalTokens - a.totalTokens);
+  return [...rows, ...rest.map((m) => ({ model: m.model, mapTo: "", input: "", output: "", cacheRead: "", cacheWrite: "", custom: false, unpriced: (m.unpricedTokens ?? 0) > 0 }))];
+}
+
+const isPrice = (text) => /^(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:e[+-]?\d+)?$/i.test(text);
+
+/** What saving one edited row means: null (nothing to do), { rm }, { set, flags } or { error }. */
+export function priceChange(before, after) {
+  const clean = Object.fromEntries(["model", "mapTo", "input", "output", "cacheRead", "cacheWrite"].map((k) => [k, String(after[k] ?? "").trim()]));
+  const same = ["mapTo", "input", "output", "cacheRead", "cacheWrite"].every((k) => clean[k] === String(before?.[k] ?? "").trim());
+  const blank = ["mapTo", "input", "output", "cacheRead", "cacheWrite"].every((k) => clean[k] === "");
+  if (!clean.model) return blank ? null : { error: "Enter a model ID." };
+  if (same && before) return null;
+  if (blank) return before?.custom ? { rm: clean.model } : null;
+  for (const k of ["input", "output", "cacheRead", "cacheWrite"]) if (clean[k] !== "" && !isPrice(clean[k])) return { error: `${clean.model}: prices are numbers, 0 or more.` };
+  if ((clean.input === "") !== (clean.output === "")) return { error: `${clean.model}: give both an input and an output price.` };
+  if (clean.input === "" && (clean.cacheRead !== "" || clean.cacheWrite !== "")) return { error: `${clean.model}: cache prices need input and output prices.` };
+  if (clean.input === "" && clean.mapTo === "") return { error: `${clean.model}: give prices or a model to map to.` };
+  if (clean.mapTo.toLowerCase() === clean.model.toLowerCase()) return { error: `${clean.model}: a model cannot map to itself.` };
+  const flags = [];
+  for (const [k, flag] of [["input", "--input"], ["output", "--output"], ["cacheRead", "--cache-read"], ["cacheWrite", "--cache-write"], ["mapTo", "--map-to"]]) if (clean[k] !== "") flags.push(flag, clean[k]);
+  return { set: clean.model, flags };
 }

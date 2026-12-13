@@ -33,7 +33,7 @@ sh install.sh
 ```
 
 This puts the mods in `~/.config/herdr-app/mods/swarm` and `mods/usage`, the CLIs at
-`~/.local/bin/swarm` and `~/.local/bin/herdr-usage`, and the skill in `~/.claude/skills/swarm`.
+`~/.local/bin/swarm` and `~/.local/bin/herdr-usage` (a link into `~/.local/share/herdr-usage`), and the skill in `~/.claude/skills/swarm`.
 `sh uninstall.sh` removes them; boards and usage caches are kept.
 
 ## Use
@@ -62,37 +62,64 @@ swarm done                                         # mark the swarm finished
 
 ## Usage: cost, tokens and limits
 
-A second mod in this repo: t3code's Usage page for Herdr. Open **Usage: cost** or **Usage: limits**
-from the command palette (or `herdr-app do tab.new --name Usage --mod usage`).
+A second mod in this repo: t3code's Usage page for Herdr. Open **Usage: cost**, **Usage: tokens**
+or **Usage: limits** from the command palette (or `herdr-app do tab.new --name Usage --mod usage`).
 
 - **Cost** and **Tokens** (Past 24h, 7, 30 or 90 days): the total, each provider's share, a daily
   (hourly for 24h) bar chart, totals (processed, cached and uncached input, output, cache
   savings), cost by type and by speed, and a breakdown by model or by day. Costs are an API-price
-  estimate: transcripts under `~/.claude/projects` and `~/.codex/sessions` priced with LiteLLM's
-  public table, fetched at most once a day.
-- **Limits**: the session, weekly, per-model and monthly windows of the accounts Claude Code and
-  Codex are signed in to, with what is left, a mark for even pace and the time to reset. The
-  figures come from the CLIs themselves (`claude` over its control channel, `codex app-server`);
-  no credential is read and no prompt is sent.
-- The chips in the header hide a provider; the choice, tab and period are remembered.
+  estimate: each agent's own history priced with LiteLLM's public table, fetched at most once a day.
+- **A model's own page**: click a model for its cost, tokens, price per million, cache hit rate,
+  its own chart and its cost and tokens by type.
+- **Custom model prices** (the sliders button, or **Set price** on an unpriced model): your own
+  USD per million tokens for a model, or map a model to another so its usage counts as that one.
+- **Limits**: the session, weekly, per-model and monthly windows of each signed-in account, with
+  what is left, a mark for even pace and the time to reset, plus banked reset credits. A Codex
+  reset can be used from here after a confirmation; Claude's are shown, and used in Claude Code.
+- **Providers**: Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi and Muse Code, named as
+  t3code names them. The
+  chips in the header hide one; only providers with usage show.
+- **Machines**: with other machines connected in Herdr, their usage and limits are added in, each
+  with its own chip. `herdr-usage` has to be installed there too.
+- The tab, period, hidden providers and machines are remembered.
+
+Where the numbers come from:
+
+| Provider | Usage | Limits |
+|---|---|---|
+| Claude Code | `~/.claude/projects` transcripts | `claude` over its control channel |
+| Codex | `~/.codex/sessions` rollouts | `codex app-server` |
+| OpenCode | `~/.local/share/opencode` database and files | OpenCode Go, with its API key (asks first) |
+| Pi | `~/.pi/agent/sessions` | none |
+| Grok Build (legacy ACP) | `~/.grok/sessions` | none |
+| Antigravity | `~/.gemini/antigravity*` conversation stores | `agy usage` (asks first) |
+| Grok Build (t3code's `cursor` provider) | its dashboard API, with `CURSOR_API_KEY` from the environment (asks first) | the same, or `CURSOR_AUTH_TOKEN` |
+| Muse Code | sessions under the home `muse serve` reports | none |
+
+Nothing uses an agent's sign-in until you press **Allow** in the panel (or run
+`herdr-usage access allow <provider>`); Claude Code and Codex are asked through their own CLIs,
+so no credential is read for them and no prompt is sent.
 
 The same numbers are in the terminal:
 
 ```sh
 herdr-usage summary --days 30    # 1, 7, 30 or 90; --json for the panel's data
 herdr-usage limits               # --cached for the last report
+herdr-usage price set my-model --input 3 --output 15 --cache-read 0.3   # or --map-to <model>; price ls, price rm
+herdr-usage access ls            # allow <provider>, deny <provider>
 ```
 
 State is in `~/.herdr/usage`: `scan.json` (parsed transcripts, by file size and time),
-`prices.json`, `limits.json`. A model LiteLLM does not list shows as **Unpriced**; price it
-yourself in `~/.herdr/usage/price-overrides.json`, in USD per million tokens:
-`{ "my-model": { "input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75 } }`.
-A shown panel answers `usage.cost`, `usage.tokens`, `usage.limits` and `usage.refresh`: bind them
-in `keys.json`, or run `herdr-app do usage.limits`.
+`prices.json`, `limits.json`, `price-overrides.json`, `access.json`. A model LiteLLM does not
+list shows as **Unpriced** until you price or map it.
+A shown panel answers `usage.cost`, `usage.tokens`, `usage.limits`, `usage.day`, `usage.week`,
+`usage.month`, `usage.quarter`, `usage.by-model`, `usage.by-time`, `usage.model`, `usage.prices`
+and `usage.refresh`: bind them in `keys.json`, or run `herdr-app do usage.limits`.
 
-Not carried over from t3code: other providers (Cursor, OpenCode, Grok, Pi, Antigravity), remote
-environments, the per-model dialog, the price editor and reset credits. Codex transcripts are
-read with a reduced version of t3code's parser.
+Different from t3code: its servers are Herdr's machines; a price applies to every shown
+machine rather than a chosen subset; Claude resets are not redeemed here because that needs
+Claude's sign-in token; and the readers keep no cache of their own except Claude Code's and
+Codex's, whose Codex parser is a reduced version of t3code's.
 
 ## Where things live
 
