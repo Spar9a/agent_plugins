@@ -185,6 +185,8 @@ machine rather than a chosen subset; Claude resets are not redeemed here because
 Claude's sign-in token; and the readers keep no cache of their own except Claude Code's and
 Codex's, whose Codex parser is a reduced version of t3code's.
 
+For a row in the sidebar, add a block to your personal layout's sidebar column: `{ "id": "usage-nav", "type": "block", "size": { "px": 30 }, "content": { "mod": "usage", "props": { "part": "nav" } } }`.
+
 ## The graph: design a swarm, watch it run
 
 **Graph** (next to the status pill in a wide Swarm tab, or the Graph tab in a narrow pane) draws one swarm as a map: the coordinator at the root, members hanging off it by elbow lines, each card with status, task, harness · model and branch state. Drag cards to arrange, scroll to pan, pinch or ± to zoom; click a card for Open, Message, Merge or Approve. Members the plan names but nobody started yet show dimmed as "planned".

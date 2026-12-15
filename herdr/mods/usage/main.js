@@ -2,7 +2,8 @@
 // transcripts through the `herdr-usage` CLI; Limits shows each CLI's subscription windows.
 // Props: { metric?: "cost" | "tokens" | "limits", days?: 1 | 7 | 30 | 90 } for a pane or tab;
 // { view: "model" | "prices" | "reset", ... } for the dialogs this mod opens over itself;
-// { view: "button" } for a layout block that opens the page (the sidebar footer's button).
+// { view: "button" } for a layout block that opens the page (the sidebar footer's button);
+// { part: "nav" } for a sidebar row that does the same.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -26,7 +27,7 @@ export default class Usage extends View {
     this.width = 900;
     this.handle = cx.focus_handle();
     if (p.view === "prices") return this.initPrices(cx, p);
-    if (p.view) return;
+    if (p.view || p.part === "nav") return;
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("usage.prefs") ?? "{}") ?? {}; } catch { saved = {}; }
     this.metric = METRICS.some(([m]) => m === (p.metric ?? saved.metric)) ? p.metric ?? saved.metric : "limits";
@@ -598,6 +599,16 @@ export default class Usage extends View {
     return this.dialog(t, div().text_size(15).font_semibold().child("Custom model prices"), "USD / million tokens", body, footer);
   }
 
+  /** A sidebar row ({ part: "nav" }): goes to the open Usage tab, or opens one. */
+  nav(t) {
+    const open = () => { const pane = panes().find((p) => p.mod === "usage"); if (pane) run("pane.focus", { pane: pane.pane }); else run("tab.new", { name: "Usage", mod: "usage" }); };
+    return h_flex().size_full().px(8).items_center()
+      .child(h_flex().id("usage-nav").flex_1().h(28).gap(8).px(8).items_center().rounded(7).text_size(13).text_color(t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip("What the coding agents cost, and their limits").on_click(open)
+        .child(svg("mods/usage/icon.svg").size(15).flex_none())
+        .child(div().flex_1().child("Usage")));
+  }
+
   /** A footer-sized button: goes to the open Usage tab, or opens one. */
   launcher(t) {
     return h_flex().size_full().items_center().justify_center().border_t(1).border_color(t.border)
@@ -642,6 +653,7 @@ export default class Usage extends View {
     if (p.view === "prices") return this.pricesDialog(t);
     if (p.view === "reset") return this.resetDialog(t);
     if (p.view === "button") return this.launcher(t);
+    if (p.part === "nav") return this.nav(t);
     // A saved price or a used reset in a dialog: read again.
     const stamp = shared("usage.changed") ?? null;
     if (stamp !== this.changed) { this.changed = stamp; cx.timer.after(20, (cx) => { this.refresh(cx, true); cx.notify(); }); }
