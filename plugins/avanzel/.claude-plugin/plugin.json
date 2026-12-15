@@ -1,0 +1,12 @@
+{
+  "name": "avanzel",
+  "version": "0.1.0",
+  "description": "Uses the Avanzel library as Claude Code's memory: reads the project's context when a session starts, and saves what the session missed afterwards. Does nothing where Avanzel isn't connected, and never edits project files.",
+  "author": {
+    "name": "Anton Parfenyuk"
+  },
+  "homepage": "https://github.com/Spar9a/agent_plugins/tree/main/plugins/avanzel",
+  "repository": "https://github.com/Spar9a/agent_plugins",
+  "license": "MIT",
+  "keywords": ["avanzel", "memory", "hooks", "mcp"]
+}

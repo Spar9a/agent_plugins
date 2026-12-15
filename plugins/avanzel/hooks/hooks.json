@@ -1,0 +1,20 @@
+{
+  "description": "Avanzel: read the library when a session starts, save what was missed after it.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          { "type": "command", "command": "bun run \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.ts\"", "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bun run \"${CLAUDE_PLUGIN_ROOT}/hooks/stop.ts\"", "timeout": 30 }
+        ]
+      }
+    ]
+  }
+}

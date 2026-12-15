@@ -1,6 +1,6 @@
 # Continual Learning (Claude Code port)
 
-Port of [cursor/plugins continual-learning](https://github.com/cursor/plugins/tree/main/continual-learning) (v1.0.0, commit `0a7e681`, Eric Zakariasson, MIT) to Claude Code. Kept in iCloud and installed with Skillshare: `skillshare plugin add <this folder> --target claude -g`; after edits, `skillshare plugin update continual-learning -g`.
+Port of [cursor/plugins continual-learning](https://github.com/cursor/plugins/tree/main/continual-learning) (v1.0.0, commit `0a7e681`, Eric Zakariasson, MIT) to Claude Code. Kept in `Spar9a/agent_plugins` and installed with Skillshare: `skillshare plugin add <this folder> --target claude -g`; after edits, `skillshare plugin update continual-learning -g`.
 
 It keeps the project's memory file up to date from Claude Code transcripts:
 
