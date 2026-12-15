@@ -1,0 +1,27 @@
+description: After an agent changes a .sql file, it checks ClickHouse SQL with the Altinity expert skills
+bindings:
+  claude:
+    events:
+      PostToolUse:
+        - matcher: Edit|Write|MultiEdit
+          hooks:
+            - type: command
+              command: '"$HOME/.claude/hooks/skillshare/clickhouse-sql-check/sql-changed"'
+              timeout: 5
+    files:
+      sql-changed: |
+        #!/bin/sh
+        # One reminder per session: its text covers every .sql file changed later.
+        input=$(cat)
+        file=$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty')
+        case "$file" in *.sql) ;; *) exit 0 ;; esac
+        mark="${TMPDIR:-/tmp}/clickhouse-sql-check-$(printf '%s' "$input" | jq -r '.session_id // "none"')"
+        [ -e "$mark" ] && exit 0
+        : > "$mark"
+        exec jq -nc --arg file "$file" '
+          {hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: (
+            "You changed \($file). If it is ClickHouse SQL, check it before you report the work as done. Do the same for every other ClickHouse .sql file you change in this session:\n"
+            + "1. For CREATE or ALTER TABLE and materialized views, load the `altinity-expert-clickhouse-schema` skill. For SELECT and INSERT ... SELECT, load `altinity-expert-clickhouse-index-analysis` and `altinity-expert-clickhouse-reporting`.\n"
+            + "2. Compare the statement with the interpretation rules and `reference.md` of each loaded skill.\n"
+            + "3. If you can reach ClickHouse (`altinity-expert-clickhouse-connection`), also run `EXPLAIN indexes = 1` on each SELECT and the skill checks for the tables it reads. Do not run a statement that writes or deletes data.\n"
+            + "4. Give the user the findings with their evidence. If you had no connection, say that the SQL was compared with the rules only and was not run on a server.")}}'

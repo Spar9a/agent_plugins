@@ -19,9 +19,13 @@ Skillshare then syncs them into the AI tools on that machine.
   `--replace`, then sync
   - `thermo-review-on-pr.yaml` - when Claude Code opens a PR with `gh pr create`, it runs the
     thermo-nuclear review on it and reports the findings in the chat
+  - `clickhouse-sql-check.yaml` - when Claude Code changes a `.sql` file, it checks ClickHouse SQL
+    with the `altinity-expert-clickhouse-*` skills in `skills/`, installed from
+    [Altinity/altinity-skills](https://github.com/Altinity/altinity-skills/tree/main/altinity-expert-clickhouse)
 
 ```bash
 skillshare hooks add thermo-review-on-pr --file ~/git-reps/agent_plugins/hooks/thermo-review-on-pr.yaml -g
+skillshare hooks add clickhouse-sql-check --file ~/git-reps/agent_plugins/hooks/clickhouse-sql-check.yaml -g
 skillshare hooks sync -g
 ```
 

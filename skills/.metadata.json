@@ -1,4 +1,90 @@
 {
   "version": 1,
-  "entries": {}
+  "entries": {
+    "altinity-expert-clickhouse-connection": {
+      "source": "github.com/Altinity/altinity-skills/altinity-expert-clickhouse/skills/altinity-expert-clickhouse-connection",
+      "type": "github-subdir",
+      "installed_at": "2026-12-15T20:51:48.536915+08:00",
+      "repo_url": "https://github.com/Altinity/altinity-skills.git",
+      "subdir": "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-connection",
+      "version": "7a90ca5",
+      "tree_hash": "27ded79afb264af7e1d4cf65b08c78f3dd19b96d",
+      "commit": "7a90ca5039cf423e0e39ff58b4d4dfe8daf8a319",
+      "file_hashes": {
+        "SKILL.md": "sha256:9c592e964f9c74113bb0acbea5e19413f2791d505eeff9f183d09f503a3b1ac6"
+      }
+    },
+    "altinity-expert-clickhouse-index-analysis": {
+      "source": "github.com/Altinity/altinity-skills/altinity-expert-clickhouse/skills/altinity-expert-clickhouse-index-analysis",
+      "type": "github-subdir",
+      "installed_at": "2026-12-15T20:51:48.94998+08:00",
+      "repo_url": "https://github.com/Altinity/altinity-skills.git",
+      "subdir": "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-index-analysis",
+      "version": "7a90ca5",
+      "tree_hash": "d918e45252d002adf708b368f38b165742b21922",
+      "commit": "7a90ca5039cf423e0e39ff58b4d4dfe8daf8a319",
+      "file_hashes": {
+        "SKILL.md": "sha256:d2d2a387bbb50c3e9afcd3ceb9b025043694eb5c81d2904892759e07d208ee55",
+        "checks.sql": "sha256:f90ca973bf2374cbd0c8bf8e0fa664634e4db24ce113c0e649589fe428f1c51d",
+        "reference.md": "sha256:eab045658f213033cce459cd049cacd8ab48dfc5b320de2e8759d93118756702"
+      }
+    },
+    "altinity-expert-clickhouse-reporting": {
+      "source": "github.com/Altinity/altinity-skills/altinity-expert-clickhouse/skills/altinity-expert-clickhouse-reporting",
+      "type": "github-subdir",
+      "installed_at": "2026-12-15T20:51:49.131426+08:00",
+      "repo_url": "https://github.com/Altinity/altinity-skills.git",
+      "subdir": "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-reporting",
+      "version": "7a90ca5",
+      "tree_hash": "d4ce05c4a087a0009647ee78e3be4c2f2fa3e814",
+      "commit": "7a90ca5039cf423e0e39ff58b4d4dfe8daf8a319",
+      "file_hashes": {
+        "SKILL.md": "sha256:b439fcdd873d2e641233446d6129e3e6c86db2567105a16dd292c5c7c1376628",
+        "checks.sql": "sha256:90141e6523609680ec26b11ed1aa8c4e187bcd4227147abba6fbc2f9815c5567",
+        "reference.md": "sha256:bf19a8bba3b365cb477073c603a99e6b6ea49c6e181f0491e2888261db6933c8"
+      }
+    },
+    "altinity-expert-clickhouse-schema": {
+      "source": "github.com/Altinity/altinity-skills/altinity-expert-clickhouse/skills/altinity-expert-clickhouse-schema",
+      "type": "github-subdir",
+      "installed_at": "2026-12-15T20:51:48.739023+08:00",
+      "repo_url": "https://github.com/Altinity/altinity-skills.git",
+      "subdir": "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-schema",
+      "version": "7a90ca5",
+      "tree_hash": "1d019771fd1a8702560445a028bdbc4700aa0363",
+      "commit": "7a90ca5039cf423e0e39ff58b4d4dfe8daf8a319",
+      "file_hashes": {
+        "SKILL.md": "sha256:3ffd0d20029a1f93235419e25fb86bd9e88176859f5f82cb84f9fc78b7a376e5",
+        "checks.sql": "sha256:f36e6e135b41ae98dfd9111505370d5579f8950e4740bac9e34c7e37f06af666",
+        "reference.md": "sha256:b307b129646044d825b64164348e5a1c994e8b951ecabf92d16973c1ab794ffd"
+      }
+    }
+  },
+  "source_baselines": [
+    {
+      "repo_url": "https://github.com/Altinity/altinity-skills.git",
+      "skills": [
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-caches",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-connection",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-dictionaries",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-grants",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-index-analysis",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-ingestion",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-kafka",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-logs",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-memory",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-merges",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-metrics",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-mutations",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-overview",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-part-log",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-replication",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-reporting",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-schema",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-security",
+        "altinity-expert-clickhouse/skills/altinity-expert-clickhouse-storage",
+        "altinity-profiler-clickhouse"
+      ]
+    }
+  ]
 }
