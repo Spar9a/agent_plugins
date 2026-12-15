@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Watch",
+  "size": 380,
+  "palette": [
+    { "title": "Watch", "command": "tab.new", "args": { "name": "Watch", "mod": "watch" }, "words": "github gitlab pull merge request review loop rules connections automation" }
+  ]
+}

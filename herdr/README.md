@@ -35,6 +35,8 @@ a live, append-only board you can watch and post to.
 
 - **Virtual harnesses** — a Harnesses tab where a base harness (Claude Code, Codex) is pointed at a custom API endpoint and models (LiteLLM, OpenRouter, your own gateway). Saved as `~/.herdr/harnesses/<name>.toml`, linked by name from swarm roles, template defaults, a whole swarm run, or a plain agent pane; keys are never stored.
 
+- **Watch** — a Watch tab and the `herdr-watch` CLI: rules that poll GitHub and GitLab through your `gh` and `glab` sign-in and start an agent for each new match, such as a pull request waiting for your review. The agent is sealed, because it reads text other people wrote: it sees a copy of the request and has no shell, network or MCP. It hands in findings and questions; Watch saves the review as pending for you, or holds it until you answer. Nothing is published without your click.
+
 ## Install
 
 Needs the Herdr app with herdr-core (`hc`), Node.js ≥ 18 and [Claude Code](https://claude.com/claude-code).
@@ -45,8 +47,8 @@ cd agent_plugins/herdr
 sh install.sh
 ```
 
-This puts the mods in `~/.config/herdr-app/mods/swarm` and `mods/usage`, the CLIs at
-`~/.local/bin/swarm` and `~/.local/bin/herdr-usage` (a link into `~/.local/share/herdr-usage`), and the skill in `~/.claude/skills/swarm`.
+This puts the mods in `~/.config/herdr-app/mods/swarm`, `mods/usage`, `mods/harnesses` and `mods/watch`, the CLIs at
+`~/.local/bin/swarm`, `~/.local/bin/herdr-harness`, `~/.local/bin/herdr-watch` and `~/.local/bin/herdr-usage` (a link into `~/.local/share/herdr-usage`), and the skill in `~/.claude/skills/swarm`.
 `sh uninstall.sh` removes them; boards and usage caches are kept.
 
 ## Use
@@ -289,6 +291,84 @@ The harness reads it at launch with `security find-generic-password -s <item> -w
 
 Editing a harness marks running agents that use it **outdated** in the Linked to box; **Restart members** restarts swarm members one at a time on the new settings. Deleting a linked harness is blocked; the dialog lists the links and offers to switch them to another harness first.
 
+## Watch: rules for GitHub and GitLab
+
+A rule says what to look for on a connection and what an agent does with each new match. The loop polls the rules. The agent is sealed and cannot post; nothing is published until you press the button.
+
+```sh
+herdr-watch connect github                          # your gh sign-in; --host for GitHub Enterprise
+herdr-watch connect gitlab --host git.example.com   # your glab sign-in
+herdr-watch rule set review --json '{"connection":"github","prompt":"Review {url}. Report only defects you would defend."}'
+herdr-watch start                                   # the loop, in a herdr-core terminal that outlives the window
+```
+
+The **Watch** tab (palette: Watch) does the same: connections, rules, Start / Stop, and the runs. A connection stores a name, the host and your user name; the token stays with `gh` or `glab`.
+
+For a row in the sidebar, add a block to your personal layout's sidebar column: `{ "id": "watch-nav", "type": "block", "size": { "px": 30 }, "content": { "mod": "watch", "props": { "part": "nav" } } }`.
+
+One file per rule:
+
+```
+~/.herdr/watch/rules/review.md
+---
+connection: github
+query: is:open is:pr draft:false review-requested:@me
+every: 5m
+harness: claude
+post: pending
+max_parallel: 2
+enabled: true
+---
+Review {url}. Read the diff and the changed files. Report only the defects you would defend to the author.
+```
+
+| Key | Meaning |
+|---|---|
+| `query` | GitHub: search syntax, as in the search box. GitLab: an API list path, such as `merge_requests?scope=all&state=opened&reviewer_username={me}`. Empty: requests waiting for your review. |
+| `every` | how often the query runs (`90s`, `5m`, `1h`; one minute at least). The poll is one `gh api` or `glab api` call and uses no model. |
+| `harness`, `model`, `args` | how the agent starts: Claude Code, or a harness of the Swarm config that is based on it. Watch cannot seal another kind of agent and refuses it. `args` adds launch flags. |
+| `post` | what happens to a result that has no questions: `pending` (default) or `never`. |
+| `max_parallel` | how many agents of this rule work at once; further matches wait. |
+| the text under the header | the agent's first message. `{url}` `{repo}` `{number}` `{author}` are filled in, and the protocol is appended. The title is not: it is the author's free text, and the agent reads it as data. |
+
+The first poll of a query starts nothing: what is already open is listed in the rule as skipped, each with **Run** (`herdr-watch run <rule> <url>`). After that, each new match starts one agent, in its own tab of a "Watch" space.
+
+**The gate.** The agent writes `outcome.json` (a summary, comments on added lines, and questions) in its folder. The loop collects it; so does the open Watch tab, and `herdr-watch report <run>` does it by hand. Then:
+
+| Result | `post` | What happens |
+|---|---|---|
+| has questions | any | nothing is posted; the run shows **needs you** with the questions and an answer box. Your answer is typed to the agent, and it writes the file again. |
+| no questions | `pending` | GitHub: a pending review. GitLab: draft notes. Only you see them; **Submit review** (or the forge's own button) publishes. |
+| no questions | `never` | kept in the run; **Post now** and **Save as pending** are there when you want them. |
+
+Publishing is always your click. It is a comment review: Watch never approves and never requests changes.
+
+A question is whatever the agent decides only you can answer, for example whether a change to a database is allowed. Say in the rule's prompt what must be asked.
+
+```sh
+herdr-watch status                       # the loop, connections, rules and the last runs
+herdr-watch answer <run> -- "<text>"     # answer a run's questions
+herdr-watch post <run> [--pending]       # publish a kept or pending review, or save it as pending
+herdr-watch dismiss <run>                # end the agent and close the run
+herdr-watch tick [<rule>]                # one pass now
+```
+
+- When a comment's line is outside the diff, the forge refuses it. Watch then puts that finding into the review text as `path:line`.
+**Prompt injection.** A pull request is text that someone else wrote, and the agent reads all of it. So the agent that reads it can do nothing else:
+
+- **Sealed agent.** `herdr-watch` fetches the request through `gh` or `glab` and lays it out in the run's own folder: `request.json` (title, description, author, changed files), `diff.patch`, and the full new text of each changed file as `files/<path>.txt`. The agent starts there as `claude --restricted --strict-mcp-config --disable-slash-commands` with the tools Read, Grep, Glob, Write and Edit. It has no shell, no network, no MCP servers, no skills and none of your settings, and its file tools stop at that folder. It cannot run the request's code, call `gh`, or read your files.
+- **`.txt` copies.** A request can add a `CLAUDE.md` or a `.claude` folder. Under their own names the agent would load them as its instructions; as `.txt` they are text to review.
+- **Checked output.** Before anything goes to the forge, the CLI drops comments on files the request does not change and makes the text inert outside code: HTML, images, links to other sites, `@mentions`, lines that start with `/` (GitLab quick actions) and `suggestion` blocks. The run's card lists what was changed.
+- **No automatic publishing.** A result becomes a pending review that only you see, or stays in the run.
+- **State out of reach.** `run.json` (which request the review goes to) and the rules are outside the agent's folder.
+
+What is left: a request can still talk the agent into a wrong or soft review. Read the review before you submit it.
+
+- A slash command such as `/pr-review` does not run in a sealed agent, and the agent sees the changed files only, not the rest of the repository. At most 50 changed files are copied, each up to 400 KB; `request.json` says which are missing.
+- Flags that turn permission prompts off are refused in a rule's `args`, as in Swarm.
+- A match gets one run. A new push to the same request does not start another; use **Run** in the rule.
+- A query returns its first 50 matches.
+
 ## Where things live
 
 | Path | What |
@@ -298,6 +378,9 @@ Editing a harness marks running agents that use it **outdated** in the Linked to
 | `hc` labels `swarm=<id>`, `swarm.name`, `swarm.role`, `swarm.harness`, `swarm.model` | the roster: live members are labeled terminals |
 | `~/.herdr/swarm/roles/<role>.md`, `~/.herdr/swarm/harnesses.json` | the config: roles and harness overrides |
 | `~/.herdr/usage/` | Usage: scan cache, price table, last limits, your price overrides |
+| `~/.herdr/watch/connections.json`, `rules/<name>.md` | Watch: connections (name, host, user) and rules |
+| `~/.herdr/watch/state.json`, `runs/<id>/` | Watch: what each rule has seen; a run's `run.json`, and `box/`: the copy of the request the agent reads and the `outcome.json` it writes |
+| `hc` labels `watch=loop`, `watch=run`, `watch.run`, `watch.rule` | Watch: the loop's terminal and each run's agent |
 
 ## Caveats
 

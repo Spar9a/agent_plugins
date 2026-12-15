@@ -15,6 +15,6 @@ const edit = (f, fn) => { if (!fs.existsSync(f)) return; let d; try { d = JSON.p
 edit(path.join(home, "keys.json"), (k) => { let n = 0; for (const [key, v] of Object.entries(k.global ?? {})) if (v && typeof v === "object" && v.args?.mod === "harnesses") { delete k.global[key]; n++; } return n > 0; });
 edit(path.join(home, "programs.json"), (p) => { let n = 0; for (const [name, v] of Object.entries(p.programs ?? {})) if (Array.isArray(v?.run) && v.run[0] === "herdr-harness") { delete p.programs[name]; n++; } return n > 0; });
 JS
-rm -rf "$herdr_home/mods/swarm" "$herdr_home/mods/usage" "$herdr_home/mods/harnesses" "$claude_home/skills/swarm" "$HOME/.local/share/herdr-usage"
-rm -f "$HOME/.local/bin/swarm" "$HOME/.local/bin/herdr-usage" "$HOME/.local/bin/herdr-harness"
-echo "Removed the Swarm, Usage and Harnesses mods, their CLIs and the /swarm skill. Boards stay in ~/.herdr/swarms, config in ~/.herdr/swarm, harnesses in ~/.herdr/harnesses."
+rm -rf "$herdr_home/mods/swarm" "$herdr_home/mods/usage" "$herdr_home/mods/harnesses" "$herdr_home/mods/watch" "$claude_home/skills/swarm" "$HOME/.local/share/herdr-usage"
+rm -f "$HOME/.local/bin/swarm" "$HOME/.local/bin/herdr-usage" "$HOME/.local/bin/herdr-harness" "$HOME/.local/bin/herdr-watch"
+echo "Removed the Swarm, Usage, Harnesses and Watch mods, their CLIs and the /swarm skill. Boards stay in ~/.herdr/swarms, config in ~/.herdr/swarm, harnesses in ~/.herdr/harnesses, watch rules and runs in ~/.herdr/watch."

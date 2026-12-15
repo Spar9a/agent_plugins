@@ -1650,5 +1650,5 @@ function main(argv = process.argv.slice(2)) {
   }
 }
 
-module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState, protocolText, parseArgv, main, parseRoleFile, serializeRoleFile, BUILTIN_ROLES, BUILTIN_HARNESSES, mergeHarnesses, launchCommand, validRole, EDGE_KINDS, normalizePlan, planFromRoster, rosterFromPlan, routeFor, planConnections, connectionsText, planText };
+module.exports = { mentions, kindOf, validName, slug, swarmId, parseBoard, recipients, memberState, protocolText, parseArgv, main, parseRoleFile, serializeRoleFile, BUILTIN_ROLES, BUILTIN_HARNESSES, mergeHarnesses, launchCommand, validRole, EDGE_KINDS, normalizePlan, planFromRoster, rosterFromPlan, routeFor, planConnections, connectionsText, planText, loadHarnesses, assertNoBypass, hc, statusWord, templatesDir, sleep };
 if (require.main === module) process.exitCode = main();

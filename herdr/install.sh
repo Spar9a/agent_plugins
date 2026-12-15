@@ -5,6 +5,7 @@
 #   the usage CLI      -> ~/.local/share/herdr-usage, linked as ~/.local/bin/herdr-usage
 #   the /swarm skill   -> $CLAUDE_CONFIG_DIR (default ~/.claude)/skills/swarm
 #   the Harnesses mod  -> mods/harnesses, and its CLI -> ~/.local/bin/herdr-harness
+#   the Watch mod      -> mods/watch, and its CLI -> ~/.local/bin/herdr-watch (it loads the swarm CLI from beside itself)
 #   a "Swarm" row above the sidebar footer and a Harnesses button in it, in your personal layout (clones `main` as `main-swarm` if you use a shipped one)
 #   cmd-shift-h (ctrl-shift-h off macOS) -> the Harnesses tab, when that key is free in keys.json
 # Safe to run again. Pass --no-layout to leave layouts alone, --no-keys to leave keys.json alone.
@@ -22,12 +23,14 @@ for tool in hc node; do
 done
 command -v herdr-app >/dev/null 2>&1 || echo "install.sh: herdr-app not on PATH; mods are copied but not checked and no layout is changed. Open Herdr once, then run this again." >&2
 
-mkdir -p "$herdr_home/mods/swarm" "$herdr_home/mods/usage" "$herdr_home/mods/harnesses" "$bin" "$claude_home/skills/swarm"
+mkdir -p "$herdr_home/mods/swarm" "$herdr_home/mods/usage" "$herdr_home/mods/harnesses" "$herdr_home/mods/watch" "$bin" "$claude_home/skills/swarm"
 cp "$root/mods/swarm/main.js" "$root/mods/swarm/logic.js" "$root/mods/swarm/mod.json" "$root/mods/swarm/icon.svg" "$herdr_home/mods/swarm/"
 cp "$root/mods/harnesses/main.js" "$root/mods/harnesses/logic.js" "$root/mods/harnesses/mod.json" "$root/mods/harnesses/icon.svg" "$herdr_home/mods/harnesses/"
 cp "$root/bin/herdr-harness.cjs" "$bin/herdr-harness" && chmod +x "$bin/herdr-harness"
 cp "$root/mods/usage/main.js" "$root/mods/usage/logic.js" "$root/mods/usage/mod.json" "$root/mods/usage/icon.svg" "$root/mods/usage/refresh.svg" "$root/mods/usage/sliders.svg" "$herdr_home/mods/usage/"
 cp "$root/bin/swarm.cjs" "$bin/swarm" && chmod +x "$bin/swarm"
+cp "$root/mods/watch/main.js" "$root/mods/watch/logic.js" "$root/mods/watch/mod.json" "$root/mods/watch/icon.svg" "$herdr_home/mods/watch/"
+cp "$root/bin/watch.cjs" "$bin/herdr-watch" && chmod +x "$bin/herdr-watch"
 # The usage CLI loads its provider readers from beside itself, so it lives in its own folder.
 usage_home="$HOME/.local/share/herdr-usage"
 rm -rf "$usage_home" && mkdir -p "$usage_home/usage-providers"
@@ -37,7 +40,7 @@ rm -f "$bin/herdr-usage" && ln -s "$usage_home/usage.cjs" "$bin/herdr-usage"
 cp "$root/skills/swarm/SKILL.md" "$claude_home/skills/swarm/"
 
 if command -v herdr-app >/dev/null 2>&1; then
-  for mod in swarm usage harnesses; do
+  for mod in swarm usage harnesses watch; do
     out="$(herdr-app check "$herdr_home/mods/$mod" 2>&1)"; rc=$?
     printf '%s\n' "$out" | grep -v "^WARN" || true
     [ "$rc" -eq 0 ] || { echo "install.sh: herdr-app check failed for $mod" >&2; exit 1; }
@@ -84,4 +87,6 @@ echo "  cli    $bin/swarm              (swarm help)"
 echo "  cli    $bin/herdr-usage        (herdr-usage help)"
 echo "  mod    $herdr_home/mods/harnesses (palette: Harnesses; herdr-app do tab.new --name Harnesses --mod harnesses)"
 echo "  cli    $bin/herdr-harness      (herdr-harness help; files in ~/.herdr/harnesses)"
+echo "  mod    $herdr_home/mods/watch     (palette: Watch; herdr-app do tab.new --name Watch --mod watch)"
+echo "  cli    $bin/herdr-watch        (herdr-watch help; files in ~/.herdr/watch)"
 echo "  skill  $claude_home/skills/swarm  (/swarm <task> in Claude Code inside Herdr)"
