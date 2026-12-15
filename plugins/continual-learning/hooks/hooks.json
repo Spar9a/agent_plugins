@@ -1,0 +1,16 @@
+{
+  "description": "Continual learning: on eligible stops, asks Claude to run the memory updater.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun run \"${CLAUDE_PLUGIN_ROOT}/hooks/continual-learning-stop.ts\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

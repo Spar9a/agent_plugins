@@ -1,0 +1,11 @@
+{
+  "name": "continual-learning",
+  "version": "1.0.0-claude.1",
+  "description": "Incrementally learns durable user preferences and workspace facts from Claude Code transcripts and keeps the project's memory file (AGENTS.md or CLAUDE.md) up to date with plain bullet points. Claude Code port of cursor/plugins continual-learning.",
+  "author": {
+    "name": "Eric Zakariasson"
+  },
+  "homepage": "https://github.com/cursor/plugins/tree/main/continual-learning",
+  "license": "MIT",
+  "keywords": ["continual-learning", "agent-memory", "transcripts", "hooks", "incremental"]
+}

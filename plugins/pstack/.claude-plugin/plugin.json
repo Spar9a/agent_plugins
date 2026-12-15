@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "pstack",
+  "version": "0.15.51-spar9a.1",
+  "description": "Anton Parfenyuk's fork of Lauren Tan's (poteto) pstack: write less, but higher quality code; rigorous agent workflows you can parallelize with confidence.",
+  "author": {
+    "name": "Anton Parfenyuk"
+  },
+  "homepage": "https://github.com/Spar9a/agent_plugins/tree/main/plugins/pstack",
+  "repository": "https://github.com/Spar9a/agent_plugins",
+  "license": "MIT",
+  "keywords": [
+    "pstack",
+    "poteto-mode",
+    "workflow",
+    "principles",
+    "agent-style",
+    "subagents",
+    "unslop"
+  ]
+}

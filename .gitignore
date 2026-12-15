@@ -1,0 +1,4 @@
+.DS_Store
+__pycache__/
+# Claude's account-synced skills; never part of this library
+skills/synced/
