@@ -1,0 +1,56 @@
+[
+  {
+    "name": "comment-noise",
+    "lens": "comments",
+    "heat": 1,
+    "means": "A comment that restates the code, narrates the change (\"added X\", \"now uses Y\"), or marks a section."
+  },
+  {
+    "name": "comment-for-unclear-code",
+    "lens": "comments",
+    "heat": 2,
+    "means": "A comment that explains what our own code does because the code is unclear. A rename, an extraction or a type would make the comment unnecessary."
+  },
+  {
+    "name": "missing-why",
+    "lens": "comments",
+    "heat": 2,
+    "means": "Tricky code with no comment: a workaround for an external constraint, an order dependency or a magic value whose reason a reader cannot recover from the code and its names."
+  },
+  {
+    "name": "dead-code",
+    "lens": "slop",
+    "heat": 2,
+    "means": "Commented-out code, leftover debug output, and unused variables, imports, parameters, functions or branches."
+  },
+  {
+    "name": "needless-abstraction",
+    "lens": "slop",
+    "heat": 2,
+    "means": "A helper, wrapper, class, option or config key that has one use and adds no meaning."
+  },
+  {
+    "name": "type-silencing",
+    "lens": "slop",
+    "heat": 2,
+    "means": "A cast, `any`, ignore or suppression whose only job is to quiet the type checker or the linter."
+  },
+  {
+    "name": "impossible-guard",
+    "lens": "slop",
+    "heat": 3,
+    "means": "A try/except, null check, default or fallback for a case that no caller can produce, or one that swallows a real failure."
+  },
+  {
+    "name": "duplication",
+    "lens": "slop",
+    "heat": 3,
+    "means": "New code that reimplements something the repository already has."
+  },
+  {
+    "name": "hollow-test",
+    "lens": "slop",
+    "heat": 3,
+    "means": "A test that cannot fail when the behaviour breaks: it asserts only on mocks, repeats the implementation, or asserts nothing."
+  }
+]
