@@ -40,8 +40,8 @@ a live, append-only board you can watch and post to.
 Needs the Herdr app with herdr-core (`hc`), Node.js ≥ 18 and [Claude Code](https://claude.com/claude-code).
 
 ```sh
-git clone https://github.com/Spar9a/herd_worksetup
-cd herd_worksetup
+git clone https://github.com/Spar9a/agent_plugins
+cd agent_plugins/herdr
 sh install.sh
 ```
 
