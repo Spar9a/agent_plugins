@@ -1,0 +1,26 @@
+description: After an agent opens a GitHub PR, it runs the thermo-nuclear review on it
+bindings:
+  claude:
+    events:
+      PostToolUse:
+        - matcher: Bash
+          hooks:
+            - type: command
+              command: '"$HOME/.claude/hooks/skillshare/thermo-review-on-pr/pr-opened"'
+              timeout: 5
+    files:
+      pr-opened: |
+        #!/bin/sh
+        # gh prints the URL of a new PR on its own line. No URL means no PR was opened.
+        exec jq -c '
+          select(.tool_input.command | test("\\bgh\\s+pr\\s+create\\b"))
+          | (.tool_response.stdout // "" | split("\n")
+             | map(select(test("^https://[^/ ]+/[^/ ]+/[^/ ]+/pull/[0-9]+$"))) | last) as $url
+          | select($url)
+          | {hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: (
+              "You opened \($url). The user wants every new PR reviewed, so do this now, once for this PR:\n"
+              + "1. Collect the output of `gh pr diff \($url)` and the full contents of the changed files.\n"
+              + "2. Start the `thermo-nuclear-code-quality-review` agent with them under the headings `### Git / diff output` and `### Changed file contents`. If they are large, save them to files and pass the paths.\n"
+              + "3. Give the user the PR URL and the findings.\n"
+              + "Do not change code or post to GitHub because of the findings unless the user asks.\n"
+              + "If you cannot start agents, say in your final report that this review is still to be done.")}}'
