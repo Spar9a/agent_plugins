@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Swarm",
+  "size": 380,
+  "palette": [
+    { "title": "Swarm", "command": "tab.new", "args": { "name": "Swarm", "mod": "swarm" }, "words": "agents workers board config swarm tab" }
+  ]
+}
