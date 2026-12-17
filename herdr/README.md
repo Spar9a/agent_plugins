@@ -90,7 +90,7 @@ args for workers and coordinators (`harnesses.json` next to `roles/` overrides a
 | harness | launch | worker defaults |
 |---|---|---|
 | claude | `claude --model M` | `--allowedTools "Bash(swarm post:*) Bash(swarm board:*) …"` |
-| codex | `codex --no-daemon -m M` | `-a never -s workspace-write`, network on, `~/.herdr` writable |
+| codex | `codex --no-daemon -m M` | `-a never -s workspace-write`, network on, no update prompt (the brief's Enter would accept it), `~/.herdr` writable |
 | pi | `pi --model M` | none (pi does not prompt) |
 | opencode | `opencode -m M` | `OPENCODE_CONFIG_CONTENT` allowing `swarm *` |
 | cursor-agent | `cursor-agent --model M` | `-f` |

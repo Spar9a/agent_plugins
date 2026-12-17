@@ -139,8 +139,8 @@ const BUILTIN_HARNESSES = {
     modelFlag: "-m M",
     autoEditsArgs: "", autoShellArgs: "", approveKeys: ["y"], denyKeys: ["n"],
     // hc's command parser strips double quotes, so the TOML array is single-quoted whole.
-    workerArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr"]'`,
-    coordinatorArgs: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr","<home>/.config/herdr-core"]'`,
+    workerArgs: `-a never -s workspace-write -c check_for_update_on_startup=false -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr"]'`,
+    coordinatorArgs: `-a never -s workspace-write -c check_for_update_on_startup=false -c sandbox_workspace_write.network_access=true -c 'sandbox_workspace_write.writable_roots=["<home>/.herdr","<home>/.config/herdr-core"]'`,
   },
   pi: { command: "pi", modelFlag: "--model M", workerArgs: "", coordinatorArgs: "", autoEditsArgs: "", autoShellArgs: "", approveKeys: ["y"], denyKeys: ["n"] },
   opencode: {
