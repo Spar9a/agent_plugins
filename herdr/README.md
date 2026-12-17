@@ -11,6 +11,9 @@ a live, append-only board you can watch and post to.
 - **`/swarm <task>`** in a Claude Code session inside Herdr. That session becomes `@coordinator`,
   splits the task into non-colliding scopes, starts named workers (`@parser`, `@docs`, …) and a
   `@verifier`, and supervises them. The coordinator does no technical work itself.
+- **`/council <problem>`** puts one problem to agents from different vendors. They answer blind, then
+  challenge each other on the board; your session checks the disputed facts and reports.
+  `/council setup` tests which models answer on your sign-ins and saves the panel as the `council` template.
 - **Live board.** Every assignment, question, diff summary and test result is a post. `@name`
   wakes that member, `@all` wakes everyone. Idle members sleep at their prompt at no cost until
   mentioned. `DONE`, `BLOCKED` and `QUESTION` posts reach the coordinator without a mention.

@@ -4,6 +4,7 @@
 #   the swarm CLI      -> ~/.local/bin/swarm
 #   the usage CLI      -> ~/.local/share/herdr-usage, linked as ~/.local/bin/herdr-usage
 #   the /swarm skill   -> $CLAUDE_CONFIG_DIR (default ~/.claude)/skills/swarm
+#   the /council skill -> the same folder, skills/council
 #   the Harnesses mod  -> mods/harnesses, and its CLI -> ~/.local/bin/herdr-harness
 #   a "Swarm" row above the sidebar footer and a Harnesses button in it, in your personal layout (clones `main` as `main-swarm` if you use a shipped one)
 #   cmd-shift-h (ctrl-shift-h off macOS) -> the Harnesses tab, when that key is free in keys.json
@@ -35,6 +36,7 @@ cp "$root/bin/usage.cjs" "$usage_home/" && chmod +x "$usage_home/usage.cjs"
 cp "$root"/bin/usage-providers/*.cjs "$usage_home/usage-providers/"
 rm -f "$bin/herdr-usage" && ln -s "$usage_home/usage.cjs" "$bin/herdr-usage"
 cp "$root/skills/swarm/SKILL.md" "$claude_home/skills/swarm/"
+mkdir -p "$claude_home/skills/council" && cp "$root/skills/council/SKILL.md" "$claude_home/skills/council/"
 
 if command -v herdr-app >/dev/null 2>&1; then
   for mod in swarm usage harnesses; do
@@ -85,3 +87,4 @@ echo "  cli    $bin/herdr-usage        (herdr-usage help)"
 echo "  mod    $herdr_home/mods/harnesses (palette: Harnesses; herdr-app do tab.new --name Harnesses --mod harnesses)"
 echo "  cli    $bin/herdr-harness      (herdr-harness help; files in ~/.herdr/harnesses)"
 echo "  skill  $claude_home/skills/swarm  (/swarm <task> in Claude Code inside Herdr)"
+echo "  skill  $claude_home/skills/council  (/council <problem>, /council setup)"

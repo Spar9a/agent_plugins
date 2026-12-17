@@ -13,8 +13,8 @@ Skillshare then syncs them into the AI tools on that machine.
   - `continual-learning` - Claude Code port of Cursor's continual-learning; see its `README.md`
   - `avanzel` - uses the Avanzel library as Claude Code's memory, separately from continual-learning; see its `README.md`
 - `herdr/`   - Swarm, Usage and Harnesses mods for the Herdr app, with their CLIs and the
-  `/swarm` skill; install with `sh herdr/install.sh`. Apache-2.0, see `herdr/LICENSE`.
-  The skill lives only here, not in `skills/`, because it needs the `swarm` CLI
+  `/swarm` and `/council` skills; install with `sh herdr/install.sh`. Apache-2.0, see `herdr/LICENSE`.
+  The skills live only here, not in `skills/`, because they need the `swarm` CLI
 - `hooks/`   - agent hooks installed through Skillshare; after an edit run the `add` line again with
   `--replace`, then sync
   - `thermo-review-on-pr.yaml` - when Claude Code opens a PR with `gh pr create`, it runs the

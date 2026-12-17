@@ -16,5 +16,6 @@ edit(path.join(home, "keys.json"), (k) => { let n = 0; for (const [key, v] of Ob
 edit(path.join(home, "programs.json"), (p) => { let n = 0; for (const [name, v] of Object.entries(p.programs ?? {})) if (Array.isArray(v?.run) && v.run[0] === "herdr-harness") { delete p.programs[name]; n++; } return n > 0; });
 JS
 rm -rf "$herdr_home/mods/swarm" "$herdr_home/mods/usage" "$herdr_home/mods/harnesses" "$claude_home/skills/swarm" "$HOME/.local/share/herdr-usage"
+rm -rf "$claude_home/skills/council"
 rm -f "$HOME/.local/bin/swarm" "$HOME/.local/bin/herdr-usage" "$HOME/.local/bin/herdr-harness"
-echo "Removed the Swarm, Usage and Harnesses mods, their CLIs and the /swarm skill. Boards stay in ~/.herdr/swarms, config in ~/.herdr/swarm, harnesses in ~/.herdr/harnesses."
+echo "Removed the Swarm, Usage and Harnesses mods, their CLIs and the /swarm and /council skills. Boards stay in ~/.herdr/swarms, config in ~/.herdr/swarm, harnesses in ~/.herdr/harnesses."
