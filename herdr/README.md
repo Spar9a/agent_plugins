@@ -292,6 +292,13 @@ The harness reads it at launch with `security find-generic-password -s <item> -w
 
 Editing a harness marks running agents that use it **outdated** in the Linked to box; **Restart members** restarts swarm members one at a time on the new settings. Deleting a linked harness is blocked; the dialog lists the links and offers to switch them to another harness first.
 
+## Open in Zed
+
+`install.sh` adds this mod when Zed is in `/Applications`.
+
+- `cmd-shift-e`, or **Open in Zed** in the command palette, opens the focused pane's git root, or its folder outside a repo.
+- Cmd-click a path in a terminal, such as `src/app.py:42`, to open that file at that line, with its repo as the project. Images, PDFs, folders and web pages without a line number open in their usual app.
+
 ## Where things live
 
 | Path | What |

@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Open in Zed",
+  "overlay": { "kind": "popup", "width": 200, "height": 32 },
+  "palette": [
+    { "title": "Open in Zed", "command": "mod.open", "args": { "name": "zed" }, "words": "editor code project folder" }
+  ],
+  "link_handlers": [{ "kind": "file", "pattern": "." }]
+}
