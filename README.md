@@ -6,6 +6,11 @@ Master copy of my agent skills, agents and Claude Code plugins. Clone it to
 Skillshare then syncs them into the AI tools on that machine.
 
 - `skills/`  - Skillshare skills source (`skillshare sync`)
+  - `grilling`, `grill-me`, `to-spec`, `to-questionnaire`, `setup-matt-pocock-skills` and
+    `spec-review` - installed from [mattpocock/skills](https://github.com/mattpocock/skills). MIT,
+    see `licenses/mattpocock-skills-LICENSE`. `spec-review` is upstream's `code-review` with another
+    name, because Claude Code has its own `/code-review`; update it with
+    `skillshare update spec-review --merge -g`, which keeps the name
 - `agents/`  - Skillshare agents source (`skillshare sync agents`)
 - `plugins/` - Claude Code plugins installed through Skillshare; after an edit run
   `skillshare plugin update <name> -g` and restart Claude Code
